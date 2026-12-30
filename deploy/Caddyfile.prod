@@ -1,0 +1,265 @@
+# Kesiv production edge — Caddy 2.11, behind Cloudflare (proxied) on port 8088.
+# Mounted over /etc/caddy/Caddyfile by docker-compose.prod.yml. See docs/production.md, ADR-020.
+#
+#   Visitor --TLS--> Cloudflare --TLS (Origin CA cert, SSL Full strict)--> :8088 here
+#   Cloudflare presents its client cert (Authenticated Origin Pulls); we REQUIRE it,
+#   so a direct hit on the origin IP without that cert fails the TLS handshake.
+#
+# Behaviour is kept in sync with deploy/Caddyfile (security_headers / app snippets); differences:
+#   - no /mockpay
+#   - API gets the real visitor IP (CF-Connecting-IP, only trusted from Cloudflare ranges)
+#   - /admin, /admin/*, /api/v1/admin/* only from ADMIN_ALLOW_IPS (space-separated IPs/CIDRs)
+#
+# http:// -> https:// is done at Cloudflare (Redirect Rule, #54), not here: a plain-HTTP hit on
+# :8088 must keep failing so the origin never answers anyone who skips Cloudflare.
+#
+# Required env (docker-compose.prod.yml): ADMIN_ALLOW_IPS
+# Required files in ./certs (read-only mount at /certs): origin.pem, origin.key (Cloudflare Origin CA),
+#   cf-origin-pull-ca.pem (the CA that signed the client cert Cloudflare presents for this hostname;
+#   our own per-hostname AOP CA, or Cloudflare's shared origin-pull CA if the zone-level cert is used)
+#   Certs are NOT in git; scripts/prod.sh sync copies them from /root/.secrets/prod-certs.
+
+{
+	admin off
+	# TLS is configured explicitly per site; no ACME, no automatic redirects.
+	auto_https off
+
+	servers {
+		# Cloudflare ranges, fetched 2026-11-06 from https://www.cloudflare.com/ips-v4 and /ips-v6.
+		# Refresh occasionally (they change rarely): docs/production.md.
+		trusted_proxies static 173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18 108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17 162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22 2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+		client_ip_headers CF-Connecting-IP
+		trusted_proxies_strict
+		timeouts {
+			read_header 10s
+			idle 2m
+		}
+	}
+}
+
+(security_headers) {
+	# `?` = set only if the upstream didn't: the API's stricter per-response headers
+	# (e.g. `Content-Security-Policy: sandbox` on /api/v1/files/*) must win (security review M6).
+	header {
+		?Strict-Transport-Security "max-age=63072000; includeSubDomains"
+		?X-Content-Type-Options "nosniff"
+		?X-Frame-Options "DENY"
+		?Referrer-Policy "strict-origin-when-cross-origin"
+		?Permissions-Policy "camera=(), geolocation=(), microphone=(self)"
+		?Cross-Origin-Opener-Policy "same-origin"
+		# One origin for SPA, admin, API and uploads: nothing legitimate embeds our resources.
+		?Cross-Origin-Resource-Policy "same-origin"
+		?Content-Security-Policy "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+		# do not advertise the proxy or its version (Caddy adds `Via: 1.1 Caddy` on proxied responses)
+		-Server
+		-Via
+	}
+}
+
+(app) {
+	import security_headers
+	encode zstd gzip
+	request_body {
+		max_size 10MB
+	}
+
+	# Staff surfaces: allowlisted IPs only (client_ip = real visitor IP from CF-Connecting-IP).
+	@admin_denied {
+		path /admin /admin/* /api/v1/admin/*
+		not client_ip {$ADMIN_ALLOW_IPS}
+	}
+	handle @admin_denied {
+		respond "Forbidden" 403
+	}
+
+	# API (incl. SSE: flush immediately, long-lived; the API pings every 15 s < Cloudflare's 100 s idle cut)
+	handle /api/* {
+		reverse_proxy api:8000 {
+			flush_interval -1
+			header_up X-Forwarded-For {client_ip}
+			transport http {
+				read_timeout 0
+			}
+		}
+	}
+
+	# SEO documents rendered by the API (review-v5.2 §6, ADR-024): crawler HTML + first paint.
+	# The SPA still boots from the same shell; the API serves it with per-route metadata. If the
+	# API cannot answer (down / 503 shell unavailable) the static shell is served instead.
+	@seo path / /p/* /a/* /help /search /sitemap.xml /robots.txt /ai.txt
+	handle @seo {
+		reverse_proxy api:8000 {
+			header_up X-Forwarded-For {client_ip}
+			header_up -X-Storefront
+			@unavailable status 502 503 504
+			handle_response @unavailable {
+				root * /srv/web
+				rewrite * /index.html
+				file_server
+			}
+		}
+	}
+
+	redir /admin /admin/ 308
+	handle_path /admin/* {
+		root * /srv/admin
+		@immutable path /assets/*
+		header @immutable Cache-Control "public, max-age=31536000, immutable"
+		@sw path /sw.js
+		header @sw Cache-Control "no-cache"
+		try_files {path} /index.html
+		file_server
+	}
+
+	# Buyer SPA (mobile-first)
+	handle {
+		root * /srv/web
+		@immutable path /assets/*
+		header @immutable Cache-Control "public, max-age=31536000, immutable"
+		@html path / /index.html
+		@sw path /sw.js
+		header @html Cache-Control "no-cache"
+		header @sw Cache-Control "no-cache"
+		try_files {path} /index.html
+		file_server
+	}
+
+	handle_errors {
+		@seo_down {
+			path / /p/* /a/* /help /search
+			expression {http.error.status_code} in [502, 503, 504]
+		}
+		handle @seo_down {
+			root * /srv/web
+			rewrite * /index.html
+			file_server
+		}
+	}
+
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				# Strip the query string (it may carry gateway parameters). The pattern uses a
+				# character class, not "\\?": inside a quoted Caddyfile token "\\?" reaches Go's
+				# regexp as an OPTIONAL BACKSLASH, which matches at position 0 and blanks the
+				# whole URI — every access log line then has "uri":"" (verified on caddy:2).
+				request>uri regexp "[?].*$" ""
+				request>headers>Referer delete
+				request>headers>X-Turnstile-Token delete
+				request>headers>X-Access-Code delete
+				request>headers>X-Api-Key delete
+			}
+		}
+	}
+}
+
+# CDK redemption site (review-v12 §8): own host, own strict CSP, NO cookies, NO shared origin with the
+# shop. Serves /srv/redeem and forwards ONLY the four redemption routes plus /redeem/config to procurement's public
+# listener on the `redeem` network. The procurement internal API (:8004) is not on that network
+# address, so no Caddy route can reach it. REDEEM_HOST defaults to redeem.invalid = site is off.
+(redeem) {
+	header {
+		?Strict-Transport-Security "max-age=63072000; includeSubDomains"
+		?X-Content-Type-Options "nosniff"
+		?X-Frame-Options "DENY"
+		?Referrer-Policy "no-referrer"
+		?Permissions-Policy "camera=(), geolocation=(), microphone=(), payment=()"
+		?Cross-Origin-Opener-Policy "same-origin"
+		?Cross-Origin-Resource-Policy "same-origin"
+		?Content-Security-Policy "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+		-Server
+		-Via
+		-Set-Cookie
+	}
+	encode zstd gzip
+	request_body {
+		max_size 128KB
+	}
+
+	@redeem_api path /redeem/preview /redeem/preflight /redeem/redeem /redeem/result /redeem/config
+	handle @redeem_api {
+		reverse_proxy procurement:8006 {
+			header_up X-Forwarded-For {client_ip}
+			header_up -Cookie
+			header_up -Authorization
+			header_up -X-Api-Key
+			transport http {
+				dial_timeout 3s
+				response_header_timeout 45s
+			}
+		}
+	}
+	handle /redeem/* {
+		respond "Not found" 404
+	}
+	handle {
+		root * /srv/redeem
+		@immutable path /assets/*
+		header @immutable Cache-Control "public, max-age=31536000, immutable"
+		@html path / /index.html
+		header @html Cache-Control "no-store"
+		try_files {path} /index.html
+		file_server
+	}
+
+	log {
+		output stdout
+		format filter {
+			wrap json
+			fields {
+				# Strip the query string (it may carry gateway parameters). The pattern uses a
+				# character class, not "\\?": inside a quoted Caddyfile token "\\?" reaches Go's
+				# regexp as an OPTIONAL BACKSLASH, which matches at position 0 and blanks the
+				# whole URI — every access log line then has "uri":"" (verified on caddy:2).
+				request>uri regexp "[?].*$" ""
+				request>headers>Cookie delete
+				request>headers>Referer delete
+				request>headers>Authorization delete
+			}
+		}
+	}
+}
+
+https://{$REDEEM_HOST:redeem.invalid}:8088 {
+	tls /certs/origin.pem /certs/origin.key {
+		client_auth {
+			mode require_and_verify
+			trust_pool file /certs/cf-origin-pull-ca.pem
+		}
+	}
+	import redeem
+}
+
+https://:8088 {
+	tls /certs/origin.pem /certs/origin.key {
+		client_auth {
+			mode require_and_verify
+			trust_pool file /certs/cf-origin-pull-ca.pem
+		}
+	}
+	import app
+}
+
+# Container-internal :80 (not published: compose maps only 8088). Two jobs:
+#  - healthcheck: wget http://127.0.0.1:80/ -> "ok"
+#  - the API fetches the built SPA shell as http://web/index.html to render the SEO pages
+#    (APP_WEB_INDEX_URL, review-v5.2 §6, ADR-024): /index.html and nothing else.
+http://:80 {
+	@shell_index {
+		host web
+		path /index.html
+	}
+	handle @shell_index {
+		root * /srv/web
+		file_server
+	}
+	@shell host web
+	handle @shell {
+		respond 404
+	}
+	handle {
+		respond "ok" 200
+	}
+}

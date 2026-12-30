@@ -1,0 +1,46 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+build/
+dist/
+
+# Secrets — never commit
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.age
+secrets/
+
+# Node
+node_modules/
+.nuxt/
+.output/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+.claude/settings.local.json
+
+# deploy runtime
+deploy/.env
+deploy/secrets/
+deploy/env/
+
+# Local dev stack (scripts/dev.sh): keys, env, logs, uploads
+.dev/
+deploy/certs/*.pem
+deploy/certs/*.key
+.vitest/
+
+# vendor docs obtained behind a login: keep out of the public repo
+docs/research/zovocard/
