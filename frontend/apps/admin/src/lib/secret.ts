@@ -19,7 +19,8 @@ export function secretLabel(f: SecretField, configuredText: string): string {
 /** Value to send to PUT /admin/site/secrets, or `undefined` when nothing should be sent (no change). */
 export function secretChange(f: SecretField): { value: string | null } | undefined {
   if (f.mode === 'clear') return f.configured ? { value: null } : undefined
-  if (f.mode === 'replace') {
+  // nothing saved yet: the input is open from the start, without a click on "Replace"
+  if (f.mode === 'replace' || !f.configured) {
     const v = f.value.trim()
     return v ? { value: v } : undefined
   }

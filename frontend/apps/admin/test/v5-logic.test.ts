@@ -49,6 +49,12 @@ describe('secret field', () => {
     expect(secretChange({ ...f, mode: 'clear' })).toEqual({ value: null })
     expect(secretChange({ ...secretFromServer(), mode: 'clear' })).toBeUndefined()
   })
+  it('first entry: typing is enough, there is no Replace button yet', () => {
+    const f = secretFromServer({ configured: false })
+    expect(secretChange(f)).toBeUndefined()
+    expect(secretChange({ ...f, value: '  ' })).toBeUndefined()
+    expect(secretChange({ ...f, value: ' first ' })).toEqual({ value: 'first' })
+  })
 })
 describe('jsonDiff', () => {
   it('reports added, removed, changed', () => {
