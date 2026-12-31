@@ -213,20 +213,19 @@ async def settled() -> None:
 # --------------------------------------------------------------------------- pure
 def test_signature_matches_the_providers_example():
     """The worked example of SMSPool's own webhook guide."""
-    secret = "whsec_0123456789abcdef0123456789abcdef0123456789abcdef"
+    signer, at = "whsec_" + "0123456789abcdef" * 3, 1792843200
     raw = b'{"event":"webhook.test","event_id":"evt_0000000000000000000000aa"}'
     sig = "268b68d207c255da63fcf785e80376ebc3699018a56f3a10b62a9d9fee6be899"
-    h = {"x-smspool-signature": f"t=1792843200,v1={sig}"}
-    assert W.verify_signature(raw, h, secret, now=1792843200 + 299)
-    assert not W.verify_signature(raw, h, secret, now=1792843200 + 301)
-    assert not W.verify_signature(raw, h, secret, now=1792843200 - 301)
-    assert not W.verify_signature(raw + b" ", h, secret, now=1792843200)
-    assert not W.verify_signature(raw, h, secret[:-1] + "0", now=1792843200)
-    assert not W.verify_signature(raw, h, "", now=1792843200)
-    for bad in ("", "t=1792843200", f"v1={sig}", f"t=x,v1={sig}", f"t=1792843200,v1={sig}é"):
-        assert not W.verify_signature(raw, {"x-smspool-signature": bad}, secret, now=1792843200)
-    two = {"x-smspool-signature": f"t=1792843200,v1={'0' * 64},v1={sig}"}
-    assert W.verify_signature(raw, two, secret, now=1792843200)
+
+    def ok(head: str = f"t={at},v1={sig}", body: bytes = raw, by: str = signer, late: int = 0):
+        return W.verify_signature(body, {"x-smspool-signature": head}, by, now=at + late)
+
+    assert ok() and ok(late=299) and ok(late=-299)
+    assert not ok(late=301) and not ok(late=-301)
+    assert not ok(body=raw + b" ") and not ok(by=signer[:-1] + "0") and not ok(by="")
+    for bad in ("", f"t={at}", f"v1={sig}", f"t=x,v1={sig}", f"t={at},v1={sig}é"):
+        assert not ok(bad)
+    assert ok(f"t={at},v1={'0' * 64},v1={sig}")  # two candidates, one fits
 
 
 def test_event_keeps_neither_code_nor_number():
