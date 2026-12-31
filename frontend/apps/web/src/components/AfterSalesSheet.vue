@@ -7,6 +7,7 @@ import {
   compressImage,
   imageExtension,
   isAcceptedImage,
+  textWeight,
   type AfterSales,
   type AfterSalesReason,
 } from '@24goods/shared'
@@ -14,7 +15,7 @@ import { api } from '../api'
 import { showSuccessToast, showToast, toastError } from '../ui'
 
 const MAX_IMAGES = 4
-const props = defineProps<{ show: boolean; orderId: string; fixedReason?: AfterSalesReason }>()
+const props = defineProps<{ show: boolean; orderId: string; fixedReason?: AfterSalesReason; sms?: boolean }>()
 const emit = defineEmits<{ 'update:show': [v: boolean]; created: [t: AfterSales] }>()
 const { t } = useI18n()
 
@@ -24,7 +25,7 @@ const images = ref<{ id: string; url: string }[]>([])
 const uploading = ref(false)
 const submitting = ref(false)
 const fileInput = ref<HTMLInputElement | null>(null)
-const valid = computed(() => description.value.trim().length >= 5 && description.value.length <= 2000)
+const valid = computed(() => textWeight(description.value) >= 5 && description.value.length <= 2000)
 
 watch(
   () => props.show,
@@ -102,6 +103,8 @@ async function submit() {
       </fieldset>
       <label class="lbl" for="as-desc">{{ t('afterSales.description') }}</label>
       <textarea id="as-desc" v-model="description" rows="4" maxlength="2000" :placeholder="t('afterSales.descriptionHint')" />
+      <!-- without proof nobody can take it up with the supplier; the form takes pictures only -->
+      <p class="proof" data-testid="proof-hint">{{ t(sms ? 'afterSales.proofSms' : 'afterSales.proof') }}</p>
       <div class="imgs">
         <div v-for="i in images" :key="i.id" class="img">
           <img :src="i.url" alt="" />
@@ -157,6 +160,12 @@ h2 {
 }
 .reason:focus-within {
   outline: 2px solid var(--c-accent-strong);
+}
+.proof {
+  margin: 8px 0;
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--c-text-2);
 }
 .lbl {
   display: block;

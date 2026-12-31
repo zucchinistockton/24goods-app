@@ -38,6 +38,7 @@ from app.core.deps import Page, client_ip, get_db, get_page, get_res, require_ad
 from app.core.errors import Conflict, Forbidden, InvalidState, NotFound, Unavailable, Validation
 from app.core.ratelimit import enforce
 from app.core.resources import Resources
+from app.core.textlen import at_least, text_weight
 from app.models import (
     AuditLog,
     CardStock,
@@ -85,9 +86,10 @@ def _no_card_number(v: str | None) -> str | None:
 
 
 class ReasonIn(BaseModel):
-    reason: str = Field(min_length=3, max_length=200)
+    reason: str = Field(max_length=200)
 
     check_reason = field_validator("reason")(_no_card_number)
+    check_length = field_validator("reason")(lambda v: at_least(v, 3))
 
 
 class FulfilIn(BaseModel):
@@ -666,9 +668,10 @@ async def fulfil_manually(
             raise Forbidden("Only an admin can mark a direct job done by hand")
         if body.code:
             raise Validation("A direct job takes no code", code="direct_no_code")
-        if len((body.reason or "").strip()) < 12:
+        if text_weight(body.reason) < 12:
             raise Validation(
-                "Say what you did at the supplier (at least 12 characters)", code="reason_required"
+                "Say what you did at the supplier (at least 12 characters, 6 in Chinese)",
+                code="reason_required",
             )
         if not body.charge_checked or not await res.redis.exists(_charge_mark(job_id, uid)):
             raise Validation(

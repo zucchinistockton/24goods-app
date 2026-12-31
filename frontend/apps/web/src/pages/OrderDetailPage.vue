@@ -648,7 +648,7 @@ function gotCode() {
         </van-button>
       </div>
       <BuyerInputSheet v-model:show="infoSheet" :config="infoConfig" :initial="order.buyer_input" :busy="infoBusy" @confirm="saveInput" />
-      <AfterSalesSheet v-model:show="asSheet" :order-id="order.id" :fixed-reason="asReason" @created="ticketCreated" />
+      <AfterSalesSheet v-model:show="asSheet" :order-id="order.id" :fixed-reason="asReason" :sms="order.delivery_mode === 'upstream_sms'" @created="ticketCreated" />
     </template>
   </div>
 </template>

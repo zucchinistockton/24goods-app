@@ -122,6 +122,7 @@ watch(() => props.orderId, () => {
   <div class="sms" data-test="sms-panel" :data-phase="phase" aria-live="polite" aria-atomic="false">
     <template v-if="phase === 'ready'">
       <p class="sms-line">{{ t('sms.readyLine') }}</p>
+      <p class="sms-proof" data-test="sms-proof-before">{{ t('sms.proofBefore') }}</p>
       <van-button block round type="primary" size="large" class="tap" :loading="busy" @click="getNumber">{{ t('sms.getNumber') }}</van-button>
     </template>
 
@@ -143,6 +144,7 @@ watch(() => props.orderId, () => {
       <van-button v-if="code" block round type="primary" class="tap" @click="copy(code)">{{ t('sms.copyCode') }}</van-button>
       <van-button v-else-if="revealFailed" block round plain type="primary" class="tap" data-test="sms-reveal-retry" @click="showCode">{{ t('sms.showCodeAgain') }}</van-button>
       <p v-if="revealedPhone" class="muted small sms-left">{{ revealedPhone }}</p>
+      <p class="sms-proof" data-test="sms-proof-after">{{ t('sms.proofAfter') }}</p>
     </template>
 
     <template v-else-if="phase === 'failed'">
@@ -177,6 +179,15 @@ watch(() => props.orderId, () => {
 .sms-code {
   font-size: 36px;
   letter-spacing: 4px;
+}
+.sms-proof {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--c-info-soft);
+  color: var(--c-text);
+  font-size: 13px;
+  line-height: 1.55;
 }
 .sms-clock {
   margin-left: 6px;

@@ -6,7 +6,7 @@
  */
 import { ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
-import { copyText, formatDateTime } from '@24goods/shared'
+import { copyText, formatDateTime, textWeight } from '@24goods/shared'
 import { client } from '../api'
 import { toastError, toastOk } from '../ui'
 
@@ -45,7 +45,7 @@ async function load() {
 watch(() => [props.orderId, props.version], load, { immediate: true })
 
 async function reveal() {
-  if (why.value.trim().length < 8 || busy.value) return
+  if (textWeight(why.value) < 8 || busy.value) return
   busy.value = true
   try {
     shown.value = await client.post<Revealed>(`/admin/orders/${seg(props.orderId)}/support-session/reveal`, { reason: why.value.trim() })
@@ -85,7 +85,7 @@ const when = (iso: string | null) => formatDateTime(iso, locale.value)
         <el-input v-model="why" :placeholder="t('orders.shared.reason')" maxlength="200" show-word-limit />
         <div class="actions">
           <el-button @click="dlg = false">{{ t('common.cancel') }}</el-button>
-          <el-button type="warning" :loading="busy" :disabled="why.trim().length < 8" @click="reveal">{{ t('orders.shared.show') }}</el-button>
+          <el-button type="warning" :loading="busy" :disabled="textWeight(why) < 8" @click="reveal">{{ t('orders.shared.show') }}</el-button>
         </div>
       </template>
       <template v-else>

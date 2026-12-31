@@ -14,7 +14,7 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -24,6 +24,7 @@ from app.core.deps import client_ip, get_db, get_res, require_admin
 from app.core.errors import InvalidState, NotFound
 from app.core.ratelimit import enforce
 from app.core.resources import Resources
+from app.core.textlen import at_least
 from app.models import PaymentAttempt, PaymentGateway, User
 from app.modules.admin.payment_gateways import session_admin
 from app.modules.auth import confirm
@@ -121,7 +122,9 @@ async def gateway_health(
 # ----------------------------------------------------------------------------- resolve attempt
 class ResolveIn(BaseModel):
     outcome: Literal["not_paid"]
-    note: str = Field(min_length=10, max_length=500)
+    note: str = Field(max_length=500)
+
+    check_note = field_validator("note")(lambda v: at_least(v, 10))
 
 
 @router.post("/payment-attempts/{attempt_id}/resolve")

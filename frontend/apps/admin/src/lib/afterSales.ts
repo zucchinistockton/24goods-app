@@ -1,5 +1,5 @@
 /** After-sales desk rules (review-v3 §7). Pure, unit-tested; the server re-checks everything. */
-import type { DeliveryMode } from '@24goods/shared'
+import { textWeight, type DeliveryMode } from '@24goods/shared'
 
 export const TICKET_STATUSES = ['open', 'processing', 'replaced', 'refunded', 'rejected', 'resolved'] as const
 export type TicketStatus = (typeof TICKET_STATUSES)[number]
@@ -34,8 +34,7 @@ export function needsConfirm(a: TicketAction): boolean {
 
 /** The staff's proof that the money went back: 3-200 characters (the server enforces it too). */
 export function isValidRefundReference(v: string | undefined | null): boolean {
-  const n = (v ?? '').trim().length
-  return n >= 3 && n <= 200
+  return textWeight(v) >= 3 && (v ?? '').trim().length <= 200
 }
 
 /** Body validation per action (returns an i18n error key or null). */

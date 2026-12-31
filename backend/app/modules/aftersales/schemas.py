@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field, field_validator
 
+from app.core.textlen import at_least
+
 Reason = Literal["not_received", "invalid_code", "wrong_item", "account_issue", "other"]
 Status = Literal["open", "processing", "replaced", "refunded", "rejected", "resolved"]
 
@@ -40,14 +42,11 @@ class ActionIn(BaseModel):
 class RefundIn(BaseModel):
     """Staff confirmation that the money was returned (v8 B)."""
 
-    reference: str = Field(min_length=3, max_length=200)
+    reference: str = Field(max_length=200)
     note: str | None = Field(None, max_length=2000)
     acknowledge_irreversible: bool = False  # see ActionIn
 
     @field_validator("reference")
     @classmethod
     def _r(cls, v: str) -> str:
-        v = v.strip()
-        if not 3 <= len(v) <= 200:
-            raise ValueError("reference must be 3-200 characters")
-        return v
+        return at_least(v, 3)

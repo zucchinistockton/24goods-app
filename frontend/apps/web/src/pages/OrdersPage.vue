@@ -202,7 +202,7 @@ const tone = (s: Order['status']) =>
         <van-empty v-else-if="finished && items.length && !shown.length" image="default" :description="t('ordersTab.emptyTab')" />
       </van-list>
     </van-pull-refresh>
-    <AfterSalesSheet v-if="asFor" v-model:show="asSheet" :order-id="asFor" @created="ticketCreated" />
+    <AfterSalesSheet v-if="asFor" v-model:show="asSheet" :order-id="asFor" :sms="items.find((x) => x.id === asFor)?.delivery_mode === 'upstream_sms'" @created="ticketCreated" />
   </div>
 </template>
 

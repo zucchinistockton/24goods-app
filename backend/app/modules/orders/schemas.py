@@ -7,6 +7,7 @@ from typing import Literal
 from pydantic import BaseModel, Field, field_validator
 
 from app.core.pow import PowIn
+from app.core.textlen import at_least
 from app.modules.payments.channel_field import PayChannel
 
 _SOURCE = re.compile(r"^[a-z0-9_-]{1,32}$")
@@ -82,7 +83,9 @@ class CancelIn(BaseModel):
 class SupportSessionRevealIn(BaseModel):
     """Why support needs the buyer's shared session (recorded in the audit log)."""
 
-    reason: str = Field(min_length=8, max_length=200)
+    reason: str = Field(max_length=200)
+
+    check_reason = field_validator("reason")(lambda v: at_least(v, 8))
 
 
 class ReleaseHoldIn(BaseModel):

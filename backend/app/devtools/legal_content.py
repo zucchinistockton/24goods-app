@@ -41,9 +41,11 @@ def _flow(text: str) -> str:
 
 
 EFFECTIVE_EN = "Effective date: 9 November 2026"
+EFFECTIVE_SALES_EN = "Effective date: 31 December 2026"  # Terms, After-sales
 EFFECTIVE_ZH = "生效日期：2026 年 11 月 9 日"
+EFFECTIVE_SALES_ZH = "生效日期：2026 年 12 月 31 日"
 
-TERMS_EN = f"""_{EFFECTIVE_EN}_
+TERMS_EN = f"""_{EFFECTIVE_SALES_EN}_
 
 These Terms of Service ("Terms") govern your use of Kesiv (the "Platform"), including its website
 and storefronts. By creating an account, placing an order or otherwise using the Platform you agree
@@ -127,6 +129,10 @@ are not delivered or not as described are provided under the
 after-sales, or one that turns out to be unfounded, we may suspend your account, revoke deliveries
 where possible and recover the amounts and fees involved.
 
+6.4 Some goods, such as SMS verification codes, come from third-party suppliers that do not check them
+beforehand. If such an item arrives but cannot be used, you must provide the evidence described in
+section 5 of the [After-sales policy](/a/after-sales). Without it, the request may be declined.
+
 ## 7. Sellers
 
 Sellers must have the right to sell what they list, describe it accurately, deliver within the
@@ -192,7 +198,7 @@ waiver. We may transfer our rights and obligations under these Terms. If a trans
 the English version, the English version prevails.
 """
 
-TERMS_ZH = f"""_{EFFECTIVE_ZH}_
+TERMS_ZH = f"""_{EFFECTIVE_SALES_ZH}_
 
 本服务条款（“本条款”）适用于您对 Kesiv（“本平台”，包括其网站及各店铺）的使用。您注册账号、下单或以其他方式
 使用本平台，即表示同意本条款以及作为本条款组成部分的[平台规则](/a/rules)、[售后政策](/a/after-sales)
@@ -256,6 +262,8 @@ TERMS_ZH = f"""_{EFFECTIVE_ZH}_
 
 6.3 发起支付争议或拒付前请先联系我们。如未先申请售后即发起拒付，或拒付经查不成立，我们可暂停您的账号，
 在可能的情况下撤回已发货内容，并追偿相关金额及费用。
+
+6.4 部分商品（例如短信验证码）由第三方供应商提供，供应商不会提前筛查。如果已收到商品但无法使用，您须提供[售后政策](/a/after-sales)第 5 条所述的凭证；没有凭证的，售后申请可能被驳回。
 
 ## 7. 卖家
 
@@ -442,7 +450,7 @@ PRIVACY_ZH = f"""_{EFFECTIVE_ZH}_
 如有隐私或个人信息相关请求，请联系客服或发送邮件至本页底部的联系邮箱。
 """
 
-AFTER_SALES_EN = f"""_{EFFECTIVE_EN}_
+AFTER_SALES_EN = f"""_{EFFECTIVE_SALES_EN}_
 
 This policy explains what happens if an order is not delivered or not as described. It is part of
 the [Terms of service](/a/terms).
@@ -469,6 +477,8 @@ with the item itself, reported within the after-sales period through the order p
 - The item delivered is not the one ordered or does not match the listing.
 - Account details do not work at first sign-in, reported within the period.
 - A subscription or service stops working during the paid period through no fault of yours.
+- An SMS verification code arrived, but the number could not be used because it was already linked to
+  another account or restricted by the platform, as shown by the evidence in section 5.
 
 ## 4. What is not covered
 
@@ -479,14 +489,18 @@ with the item itself, reported within the after-sales period through the order p
   platform's rules.
 - Restrictions, bans or policy changes by a third-party platform not caused by a defect present at
   delivery.
-- Requests made after the period ends, or without enough evidence.
+- Requests made after the period ends, or without enough evidence. For an SMS verification code that
+  arrived but could not be used, that means without a screenshot or screen recording.
 
 ## 5. How to request
 
 1. Open the order and tap **Request after-sales** before the deadline.
-2. Choose a reason, describe the problem and attach screenshots or a screen recording that shows
-   the error, with the time visible where possible.
-3. Leave the item as delivered and answer follow-up questions. A request may be closed if you do
+2. Choose a reason, describe the problem and attach screenshots that show the error, with the time
+   visible where possible. Keep a screen recording, if you made one; support will ask for it.
+3. **SMS verification codes:** numbers come from suppliers and cannot be checked beforehand. As soon
+   as the error appears, take a screenshot or, better, a screen recording that shows the number, the
+   code, the error message and the time. We need it to take the matter up with the supplier.
+4. Leave the item as delivered and answer follow-up questions. A request may be closed if you do
    not reply within 72 hours.
 
 Only one request can be open per order at a time.
@@ -516,7 +530,7 @@ may lead to account suspension, revocation of deliveries where possible and reco
 Nothing in this policy affects rights you have under applicable law that cannot be excluded.
 """
 
-AFTER_SALES_ZH = f"""_{EFFECTIVE_ZH}_
+AFTER_SALES_ZH = f"""_{EFFECTIVE_SALES_ZH}_
 
 本政策说明订单未发货或与描述不符时的处理方式，是[服务条款](/a/terms)的组成部分。
 
@@ -538,6 +552,7 @@ AFTER_SALES_ZH = f"""_{EFFECTIVE_ZH}_
 - 所发商品与所购商品不符或与描述不符。
 - 账号信息在首次登录时无法使用，且在期限内提出。
 - 订阅或服务在已付费期间内非因您的原因停止工作。
+- 已收到短信验证码，但号码已绑定其他账号或被平台限制而无法使用，且有第 5 条所述的凭证。
 
 ## 4. 不在保障范围
 
@@ -545,13 +560,14 @@ AFTER_SALES_ZH = f"""_{EFFECTIVE_ZH}_
 - 发货后已兑换、使用、分享或修改的商品。
 - 因您自身原因造成的问题，例如未按发货说明操作或违反第三方平台规则。
 - 第三方平台的限制、封禁或政策变化，且并非由发货时已存在的缺陷导致。
-- 超过期限或证据不足的申请。
+- 超过期限或证据不足的申请。对于已收到但无法使用的短信验证码，没有截图或录屏即属于证据不足。
 
 ## 5. 如何申请
 
 1. 在截止时间前打开订单，点击 **申请售后**。
-2. 选择原因、描述问题，并上传能显示错误的截图或录屏，尽量包含时间。
-3. 保持商品为发货时的状态，并及时回复客服的询问。如 72 小时内未回复，申请可能被关闭。
+2. 选择原因、描述问题，并上传能显示错误的截图，尽量包含时间。如有录屏请先保留，客服需要时会联系您。
+3. **短信验证码：** 号码由供应商提供，无法提前核验。出现错误时请立即截图，最好录屏，画面需包含手机号、验证码、错误提示和时间。我们需要凭此向供应商核实。
+4. 保持商品为发货时的状态，并及时回复客服的询问。如 72 小时内未回复，申请可能被关闭。
 
 每个订单同一时间只能有一个进行中的申请。
 

@@ -19,6 +19,7 @@ import {
   multiplyAmount,
   normalizeAmount,
   safeAssetUrl,
+  textWeight,
   usePasteImage,
   visibleEmail,
   type Attachment,
@@ -71,7 +72,7 @@ function openResolve(id: string) {
   resolveDlg.value = true
 }
 async function submitResolve() {
-  if (resolveBusy.value || resolveNote.value.trim().length < 10) return
+  if (resolveBusy.value || textWeight(resolveNote.value) < 10) return
   resolveBusy.value = true
   try {
     await client.post(`/admin/payment-attempts/${encodeURIComponent(resolveId.value)}/resolve`, {
@@ -520,7 +521,7 @@ defineExpose({ reload: () => props.orderId && load(props.orderId) })
           <el-input v-model="resolveNote" type="textarea" :rows="3" maxlength="500" show-word-limit :placeholder="t('orders.unknownAttempt.note')" />
           <template #footer>
             <el-button @click="resolveDlg = false">{{ t('common.cancel') }}</el-button>
-            <el-button type="warning" :disabled="resolveNote.trim().length < 10" :loading="resolveBusy" @click="submitResolve">{{ t('orders.unknownAttempt.submit') }}</el-button>
+            <el-button type="warning" :disabled="textWeight(resolveNote) < 10" :loading="resolveBusy" @click="submitResolve">{{ t('orders.unknownAttempt.submit') }}</el-button>
           </template>
         </el-dialog>
 

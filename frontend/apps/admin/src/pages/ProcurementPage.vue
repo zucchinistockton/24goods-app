@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import { ArrowDown, ArrowUp, Download, Plus, Refresh } from '@element-plus/icons-vue'
-import { createCoalescer, formatDateTime, isApiError, type AdminVariant } from '@24goods/shared'
+import { createCoalescer, formatDateTime, isApiError, textWeight, type AdminVariant } from '@24goods/shared'
 import { apiV3, client } from '../api'
 import type { AdminProductV3 } from '../api-v3'
 import {
@@ -167,10 +167,10 @@ async function submitDlg() {
   const code = dlg.code.trim()
   const direct = j.kind === 'direct'
   if (dlg.action === 'fulfil' && !direct && !code) return void (dlg.error = t('procurement.err.codeRequired'))
-  if (dlg.action === 'fulfil' && direct && reason.length < 12) return void (dlg.error = t('procurement.err.reason_required'))
+  if (dlg.action === 'fulfil' && direct && textWeight(reason) < 12) return void (dlg.error = t('procurement.err.reason_required'))
   if (dlg.action === 'fulfil' && direct && (!chk.confirmed || !chk.data || chk.jobId !== j.id))
     return void (dlg.error = t('procurement.err.charge_check_required'))
-  if (dlg.action !== 'fulfil' && reason.length < 3) return void (dlg.error = t('procurement.err.reasonRequired'))
+  if (dlg.action !== 'fulfil' && textWeight(reason) < 3) return void (dlg.error = t('procurement.err.reasonRequired'))
   acting.value = dlg.action
   try {
     if (dlg.action === 'fulfil')
