@@ -87,10 +87,6 @@ h1 {
   font-size: 16px;
   margin: 16px 0 6px;
 }
-.body :deep(a) {
-  color: var(--c-price);
-  text-decoration: underline;
-}
 .body :deep(img) {
   max-width: 100%;
   height: auto;

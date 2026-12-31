@@ -70,7 +70,7 @@ export default {
       cards: '在{site}中删除所有已保存的银行卡。',
       cardsLink: '付款方式',
       export: '打开 {site} 并刷新页面，用插件重新导出文件。导出后请保持登录。',
-      permanent: '付款资料关闭后无法恢复，其中的付费 Google 服务和余额也会一并终止。',
+      permanent: '关闭后无法恢复，请自行备份付款信息。',
     },
   },
 }

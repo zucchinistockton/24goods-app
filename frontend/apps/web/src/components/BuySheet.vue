@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, h, onBeforeUnmount, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import { ProductThumb } from '@24goods/shared/ui'
@@ -34,6 +34,7 @@ import { usePow, isPowAbort } from '../composables/usePow'
 import { useTurnstile } from '../composables/useTurnstile'
 import CredentialsSheet from './CredentialsSheet.vue'
 import PowStatus from './PowStatus.vue'
+import SiteText from './SiteText.vue'
 import { ask, errorText, showToast, toastError } from '../ui'
 import type { ApiError } from '@24goods/shared'
 import { isPreflightRefusal, preflightRefusal } from '../lib/preflightText'
@@ -206,7 +207,7 @@ async function placeOrder() {
  *  it in a dialog (not a toast that vanishes) and offer a fresh paste when the session is the problem. */
 async function preflightRefused(e: ApiError) {
   const { text: msg, repaste } = preflightRefusal(e, t, locale.value, errorText)
-  const again = await ask(t('direct.preflight.title'), msg, repaste ? t('direct.pasteAgain') : t('common.ok'), repaste ? t('common.cancel') : undefined)
+  const again = await ask(t('direct.preflight.title'), () => h(SiteText, { text: msg }), repaste ? t('direct.pasteAgain') : t('common.ok'), repaste ? t('common.cancel') : undefined)
   if (again && repaste && isDirect.value) {
     pendingGuest = false
     showSession.value = true

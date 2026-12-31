@@ -23,6 +23,8 @@ import { isPreflightRefusal, preflightRefusal } from '../lib/preflightText'
 import { errorText } from '../ui'
 import { onPhone } from '../lib/device'
 import { sessionHowStep, summariseSession, type SessionSummary } from '../lib/sessionSummary'
+import { GOOGLE_HELPER_URL } from '../lib/siteLinks'
+import SiteText from './SiteText.vue'
 
 /**
  * `precheck` (issue #191): start the account check at the paste instead of at "Place order", where the
@@ -165,8 +167,15 @@ const when = (ms: number) => new Intl.DateTimeFormat(locale.value, { dateStyle: 
       <p class="lead">{{ purpose === 'check' ? t('halfcheck.sessionLead') : t('direct.lead') }}</p>
       <p v-if="phone" class="phone-note" role="note" data-testid="phone-note">{{ how === 'gpt' ? t('direct.phoneNoteGpt') : t('direct.phoneNote') }}</p>
       <ol class="how">
-        <li>{{ how === 'gemini' ? t('direct.how1gemini') : t('direct.how1') }}</li>
-        <li v-if="how === 'gemini'" data-testid="how-gemini">{{ t('direct.how2gemini') }}</li>
+        <li v-if="how === 'gemini'">
+          <SiteText :text="t('direct.how1gemini')" />
+          <a :href="GOOGLE_HELPER_URL" target="_blank" rel="noopener" class="open-session" data-testid="helper-download">
+            <span>↓ {{ t('direct.helperDownload') }}</span>
+            <span class="url">google-cookie-exporter.zip</span>
+          </a>
+        </li>
+        <li v-else>{{ t('direct.how1') }}</li>
+        <li v-if="how === 'gemini'" data-testid="how-gemini"><SiteText :text="t('direct.how2gemini')" /></li>
         <!-- the ChatGPT session page is shown for ChatGPT and nothing else: an unknown kind gets
              the neutral step, never instructions for the wrong vendor -->
         <li v-else-if="how === 'gpt'">
@@ -181,7 +190,7 @@ const when = (ms: number) => new Intl.DateTimeFormat(locale.value, { dateStyle: 
       </ol>
       <label class="label" for="direct-session">{{ how === 'gemini' ? t('direct.labelGemini') : t('direct.label') }}</label>
       <div v-if="summary" class="held" :class="{ bad: summary.problem || refusal }" role="status" data-testid="session-summary">
-        <p v-if="refusal" class="held-title" data-testid="precheck-refused">{{ refusal }}</p>
+        <p v-if="refusal" class="held-title" data-testid="precheck-refused"><SiteText :text="refusal" /></p>
         <template v-else-if="!summary.problem">
           <p class="held-title">{{ t('direct.received', { size: size(summary.bytes) }) }}</p>
           <p v-if="fileName" class="from-file" data-testid="from-file">{{ t('direct.fromFile', { name: fileName }) }}</p>
@@ -286,11 +295,6 @@ const when = (ms: number) => new Intl.DateTimeFormat(locale.value, { dateStyle: 
   line-height: 1.6;
   color: var(--c-text-2);
 }
-.how a {
-  color: inherit;
-  text-underline-offset: 3px;
-  word-break: break-all;
-}
 .label {
   display: block;
   margin-bottom: 6px;
@@ -316,7 +320,7 @@ const when = (ms: number) => new Intl.DateTimeFormat(locale.value, { dateStyle: 
   border-radius: 10px;
 }
 .drop.over {
-  outline: 2px dashed var(--c-primary, #1677ff);
+  outline: 2px dashed var(--c-link);
   outline-offset: 2px;
 }
 .file-row {
@@ -430,9 +434,9 @@ const when = (ms: number) => new Intl.DateTimeFormat(locale.value, { dateStyle: 
   min-height: 44px;
   margin: 8px 0 4px;
   padding: 8px 12px;
-  border: 1px solid var(--c-primary, #1677ff);
+  border: 1px solid var(--c-link);
   border-radius: 10px;
-  color: var(--c-primary, #1677ff);
+  color: var(--c-link);
   font-weight: 600;
   text-decoration: none;
   word-break: break-all;

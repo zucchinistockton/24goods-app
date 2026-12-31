@@ -6,6 +6,7 @@ import { showToast, showSuccessToast, showFailToast, showLoadingToast, closeToas
 import 'vant/es/toast/style'
 import 'vant/es/dialog/style'
 import 'vant/es/image-preview/style'
+import type { VNode } from 'vue'
 import { errorI18nKey, isApiError } from '@24goods/shared'
 import { i18n } from './i18n'
 
@@ -42,7 +43,7 @@ export async function confirm(title: string, message: string): Promise<boolean> 
 }
 
 /** Promise-based dialog with one or two buttons; resolves true for the main button. */
-export async function ask(title: string, message: string, main: string, cancel?: string): Promise<boolean> {
+export async function ask(title: string, message: string | (() => VNode), main: string, cancel?: string): Promise<boolean> {
   try {
     await showConfirmDialog({ title, message, confirmButtonText: main, showCancelButton: Boolean(cancel), cancelButtonText: cancel })
     return true

@@ -38,10 +38,32 @@ a {
 }
 /* text written by staff (product details, instructions, articles, announcements): Vant's reset takes
    the look of links and lists away, so a link read as plain words and steps had no numbers */
-.safe-html a {
-  color: var(--c-info-ink);
+.safe-html a,
+.site-link {
+  color: var(--c-link);
+  font-weight: 500;
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+/* a website opens in a new tab, a download is a button: the buyer sees which one it is before tapping
+   (owner 2026-12-31). The signs are decoration, so screen readers get an empty text for them. */
+.safe-html a[target='_blank']:not([href*='/downloads/'])::after,
+.site-link::after {
+  content: '\2009\2197\FE0E';
+  content: '\2009\2197\FE0E' / '';
+}
+.safe-html a[href*='/downloads/'] {
+  display: inline-block;
+  margin: 2px 4px 2px 0;
+  padding: 5px 12px;
+  border: 1px solid currentColor;
+  border-radius: 8px;
+  background: var(--c-info-soft);
+  text-decoration: none;
+}
+.safe-html a[href*='/downloads/']::before {
+  content: '\2193\2009';
+  content: '\2193\2009' / '';
 }
 .safe-html ol,
 .safe-html ul {

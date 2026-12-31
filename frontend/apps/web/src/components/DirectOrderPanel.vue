@@ -113,14 +113,14 @@ const stateText = (s: string | null) => (s && te(`direct.state.${s}`) ? t(`direc
         <h4>{{ t('direct.retry.profileTitle') }}</h4>
         <ol>
           <i18n-t keypath="direct.retry.open" tag="li" scope="global">
-            <template #site><a :href="GOOGLE.payments" target="_blank" rel="noopener noreferrer">payments.google.com</a></template>
+            <template #site><a :href="GOOGLE.payments" target="_blank" rel="noopener noreferrer" class="site-link">payments.google.com</a></template>
           </i18n-t>
           <li>{{ t('direct.retry.settings') }}</li>
           <i18n-t keypath="direct.retry.cards" tag="li" scope="global">
-            <template #site><a :href="GOOGLE.cards" target="_blank" rel="noopener noreferrer">{{ t('direct.retry.cardsLink') }}</a></template>
+            <template #site><a :href="GOOGLE.cards" target="_blank" rel="noopener noreferrer" class="site-link">{{ t('direct.retry.cardsLink') }}</a></template>
           </i18n-t>
           <i18n-t keypath="direct.retry.export" tag="li" scope="global">
-            <template #site><a :href="GOOGLE.play" target="_blank" rel="noopener noreferrer">play.google.com</a></template>
+            <template #site><a :href="GOOGLE.play" target="_blank" rel="noopener noreferrer" class="site-link">play.google.com</a></template>
           </i18n-t>
         </ol>
         <p class="hint">{{ t('direct.retry.permanent') }}</p>
@@ -179,10 +179,6 @@ const stateText = (s: string | null) => (s && te(`direct.state.${s}`) ? t(`direc
 }
 .fix li + li {
   margin-top: 6px;
-}
-.fix a {
-  color: var(--c-info-ink);
-  text-decoration: underline;
 }
 .again {
   margin-top: 16px;

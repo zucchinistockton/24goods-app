@@ -41,6 +41,7 @@
   --c-bad-ink: #b42318;
   --c-info-soft: #eef2ff;
   --c-info-ink: #3b4fb8;
+  --c-link: #0b5cff; /* links in texts and instructions */
   --c-on-danger: #ffffff; /* text on a --c-danger badge */
   --c-skeleton: #e9e9e9;
   --c-focus-ring: #1f1f1f;
@@ -167,6 +168,7 @@
   --c-bad-ink: #ff9a8f;
   --c-info-soft: #1d2340;
   --c-info-ink: #a9b8ff;
+  --c-link: #7fb0ff;
   --c-on-danger: #1f1f1f;
   --c-skeleton: #2b2a27;
   --c-focus-ring: #ffd60a;

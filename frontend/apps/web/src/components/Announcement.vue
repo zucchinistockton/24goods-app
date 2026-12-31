@@ -176,10 +176,6 @@ function closeBanner() {
   line-height: 1.6;
   overflow-wrap: anywhere;
 }
-.rich :deep(a) {
-  color: inherit;
-  text-decoration: underline;
-}
 .rich :deep(p),
 .rich :deep(ul),
 .rich :deep(ol) {

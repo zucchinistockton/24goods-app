@@ -70,7 +70,7 @@ export default {
       cards: 'Remove every saved card under {site}.',
       cardsLink: 'Payment methods',
       export: 'Open {site}, refresh the page and export a new file with the helper. Stay signed in afterwards.',
-      permanent: 'Closing a payments profile is permanent and ends paid Google services and any balance on it.',
+      permanent: 'Once closed, it cannot be restored. Please back up your payment information yourself.',
     },
   },
 }
