@@ -54,6 +54,22 @@ REGIONAL_PRODUCTS = ("gpt", "gemini")
 # ignored, the card is charged in the region's local money.
 GEMINI_COUNTRIES = ("US", "JP", "TR", "EG")
 GEMINI_CURRENCY = "USD"
+# Codex credits (owner 2026-12-31): a one-off purchase for an account that ALREADY holds a paid
+# plan, so the account rules are the opposite of a subscription's (:func:`credit_problem`). The keys
+# are the vendor's registry keys; every other ``credit*`` key stays refused.
+CREDIT_PLANS: dict[str, int] = {
+    "credit250": 250,
+    "credit500": 500,
+    "credit1000": 1000,
+    "credit2500": 2500,
+    "credit5000": 5000,
+}
+# registry ``offshore_countries`` of the credit keys plus the vendor's home region (read live
+# 2026-12-31). ``payment_regions`` also lists DE, MX and SE, which sell no credits.
+CREDIT_COUNTRIES = ("PH", "US", "EG", "CL", "JP")
+# OpenAI sells credits to personal Plus and Pro accounts; Free and Go only to "a limited group",
+# and a Business workspace has its own pool. ``prolite`` / ``pro_5x`` ... all start with ``pro``.
+CREDIT_ACCOUNT_PLANS = ("plus", "pro")
 
 # order statuses (vendor §6.18.5 / §6.18.7 / §7.5). Anything not listed here is treated as still
 # in progress (never as success): the pending bound in the engine ends an order that never moves.
@@ -121,7 +137,8 @@ def direct_spec(offer: OfferSpec) -> DirectSpec | None:
 
     ``product`` is REQUIRED (no default: a missing one would be a silent ``gpt`` order) and must be
     in the closed enum; ``plan`` is the registry key, never a ``*_renew`` (card binding) or
-    ``credit*`` (add-on) key; ``card_id`` is the funding card. Claude / Grok are pinned to
+    unlisted ``credit*`` key (:data:`CREDIT_PLANS`, which always name their country);
+    ``card_id`` is the funding card. Claude / Grok are pinned to
     ``US`` / ``USD``; Gemini to :data:`GEMINI_COUNTRIES` with ``USD``; a GPT offer may name any
     ``payment_country`` + ``payment_currency`` pair."""
     if offer.kind != "direct":
@@ -132,7 +149,13 @@ def direct_spec(offer: OfferSpec) -> DirectSpec | None:
         return None
     if not isinstance(plan, str) or not _PLAN_RE.fullmatch(plan):
         return None
-    if plan.endswith("_renew") or plan.startswith("credit"):
+    if plan.endswith("_renew"):
+        return None
+    if plan.startswith("credit") and not (
+        product == "gpt"
+        and is_credit_plan(plan)
+        and p.get("payment_country") in CREDIT_COUNTRIES  # pinned: the price is known per country
+    ):
         return None
     mode = p.get("card_mode", "fixed")
     if mode not in CARD_MODES:  # ``auto_issue`` and anything else: refused
@@ -182,6 +205,24 @@ def half_funding_base(offer_cost_usd: Decimal | None, vendor_usd: Decimal | None
 def is_half_plan(plan: object) -> bool:
     """``plus_half`` and the Grok ``*_half`` keys (half price needs an eligible account)."""
     return isinstance(plan, str) and (plan == "plus_half" or plan.endswith("_half"))
+
+
+def is_credit_plan(plan: object) -> bool:
+    """Codex credits: bought on top of a running plan, never a plan themselves."""
+    return isinstance(plan, str) and plan in CREDIT_PLANS
+
+
+def credit_problem(pf: Preflight) -> str | None:
+    """Why this account cannot take Codex credits (None = it can). A running subscription is what
+    credits NEED, so ``subscription_has_active`` and ``can_purchase_at`` (when the next plan can be
+    bought) say nothing against them; a block or an unpaid subscription does."""
+    if pf.blocking_reason:
+        return "preflight_blocked"
+    if pf.recovery_required:
+        return "subscription_recovery_required"
+    if pf.current_plan is None:  # not named: the vendor's flag decides, and its own order check
+        return None if pf.has_active else "credit_plan_required"
+    return None if pf.current_plan.startswith(CREDIT_ACCOUNT_PLANS) else "credit_plan_required"
 
 
 def client_request_id(job_id: str, attempt: int = 0) -> str:
@@ -750,6 +791,8 @@ __all__ = [
     "CARD_MODES",
     "CARD_REFUSAL_CODES",
     "CARD_WAIT_CODES",
+    "CREDIT_COUNTRIES",
+    "CREDIT_PLANS",
     "DIRECT_PRODUCTS",
     "DONE",
     "FAILED",
@@ -762,9 +805,11 @@ __all__ = [
     "DirectSpec",
     "Preflight",
     "client_request_id",
+    "credit_problem",
     "delivery_text",
     "direct_spec",
     "failed_precharge_clean",
+    "is_credit_plan",
     "order_body",
     "order_id_of",
     "order_phase",

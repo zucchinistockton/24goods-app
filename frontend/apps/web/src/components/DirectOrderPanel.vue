@@ -8,6 +8,7 @@ import { useI18n } from 'vue-i18n'
 import type { DirectOrderInfo } from '@24goods/shared'
 import { api } from '../api'
 import DirectProgress from './DirectProgress.vue'
+import { directPlanText } from '../lib/directPlan'
 import { createCoalescer } from '../lib/progressUi'
 import DirectSessionSheet from './DirectSessionSheet.vue'
 import { useRealtimeStore } from '../stores/realtime'
@@ -90,7 +91,7 @@ const stateText = (s: string | null) => (s && te(`direct.state.${s}`) ? t(`direc
       </div>
       <div v-if="info.plan">
         <dt>{{ t('direct.plan') }}</dt>
-        <dd>{{ info.plan }}</dd>
+        <dd>{{ directPlanText(info.plan, (n) => t('direct.codexCredits', { n })) }}</dd>
       </div>
       <div>
         <dt>{{ t('direct.status') }}</dt>

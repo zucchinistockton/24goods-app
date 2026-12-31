@@ -106,6 +106,7 @@ export default {
     preorder_manual_only: 'Pre-orders are only for manually delivered products.',
     preflight_session_invalid: 'This session no longer works. Signing in to this shop again does not help: open the website of the account that should receive the plan (for example chatgpt.com), sign out there, sign in again, then copy a fresh session and paste it here. You have not been charged.',
     preflight_plan_active: 'This account already has an active plan, so it cannot take this one now. You have not been charged.',
+    preflight_plan_required: 'Codex credits need a personal ChatGPT account with an active Plus or Pro plan. Get a plan for this account first, or use another account. You have not been charged.',
     preflight_purchase_not_yet: 'This account cannot take a new plan yet. Please try again later. You have not been charged.',
     preflight_upgrade_unavailable: 'An upgrade of this account to the chosen plan is not available right now. You have not been charged.',
     preflight_account_blocked: 'This account cannot be upgraded right now. Please contact support. You have not been charged.',

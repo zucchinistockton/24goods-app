@@ -131,6 +131,7 @@ export const API_ERROR_CODES = [
   // review-v12 §24: the account pre-check before payment
   'preflight_session_invalid',
   'preflight_plan_active',
+  'preflight_plan_required',
   'preflight_purchase_not_yet',
   'preflight_upgrade_unavailable',
   'preflight_account_blocked',

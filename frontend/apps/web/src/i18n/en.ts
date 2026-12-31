@@ -312,8 +312,8 @@ export default {
   direct: {
     shareWithSupport: 'If the top-up fails, let support see this session to find out why. It is kept sealed for 72 hours at most and every look is logged.',
     title: 'Connect your account',
-    lead: 'This plan is applied to your own account. To do that we need your account session once.',
-    how1: 'Use Chrome on a computer (Mac or Windows), ideally in a new Incognito window, and sign in to the account that should receive the plan with its e-mail and password (not a passkey, not on a phone).',
+    lead: 'Your purchase is applied to your own account. To do that we need your account session once.',
+    how1: 'Use Chrome on a computer (Mac or Windows), ideally in a new Incognito window, and sign in to the account you are buying for with its e-mail and password (not a passkey, not on a phone).',
     how1gemini: 'Use Chrome on a computer and sign in to the Google account that should receive the plan. Install the cookie-export extension linked in the product description.',
     how2gemini: 'Open google.com in that browser, click the extension and export the cookies for this account (its “Export” / “Copy as JSON” button).',
     how2gpt: 'Tap the button below. The page opens in a new tab; select everything it shows and copy it.',
@@ -343,7 +343,7 @@ export default {
     preflight: {
       title: 'Account check',
       checking: 'Checking your account…',
-      passed: 'Account checked: it can take this plan',
+      passed: 'Account checked: you can place the order',
       sameSession: 'This is the same session that was just refused, so the answer is the same. On the website of the account (for example chatgpt.com), sign out first, sign in again, reload the session page and copy the new text. You have not been charged.',
       planActive: 'This account already has an active {plan} plan, so it cannot take this one now. You have not been charged.',
       buyFrom: '{account} still has {plan} until {date}. The same plan can be bought again from that date: nothing is wrong with the account and you have not been charged. A higher plan (Pro) can be bought now as an upgrade.',
@@ -364,6 +364,7 @@ export default {
     orderTitle: 'Your account',
     account: 'Account',
     accountPending: 'Being checked',
+    codexCredits: '{n} Codex credits',
     plan: 'Plan',
     status: 'Status',
     state: {

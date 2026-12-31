@@ -82,7 +82,8 @@ class RegistryEntry:
 class AccountCheck:
     """Outcome of :meth:`ZovoCardSupplier.account_check` (no secret in it). ``reason`` for a
     ``blocked`` account: ``session_invalid`` | ``plan_active`` | ``purchase_not_yet`` |
-    ``account_blocked``; for ``unavailable`` a cleaned vendor / transport code (staff only)."""
+    ``plan_required`` (credits) | ``account_blocked``; for ``unavailable`` a cleaned vendor /
+    transport code (staff only)."""
 
     status: str  # passed | blocked | unavailable
     reason: str = ""
@@ -1621,6 +1622,19 @@ class ZovoCardSupplier:
             "current_plan": pf.current_plan,
             "can_purchase_at": pf.can_purchase_at.isoformat() if pf.can_purchase_at else None,
         }
+        if dr.is_credit_plan(plan):  # sold ON TOP of a running plan: the opposite rules
+            why = dr.credit_problem(pf)
+            log.info(  # no account data: how the vendor answers a subscribed account
+                "credit preflight plan=%s problem=%s quoted=%s quote_error=%s",
+                plan, why, plan in pf.quotes, pf.quote_error,
+            )  # fmt: skip
+            if why == "credit_plan_required":
+                return AccountCheck("blocked", "plan_required", **seen)
+            if why is not None:
+                return AccountCheck("blocked", "account_blocked", **seen)
+            if pf.quote_error:
+                return AccountCheck("unavailable", "quote_error", **seen)
+            return AccountCheck("passed", "", **seen)
         base = plan[: -len("_half")] if dr.is_half_plan(plan) else plan
         if pf.current_plan is not None and pf.current_plan in (plan, base):
             return AccountCheck("blocked", "plan_active", **seen)
@@ -1801,7 +1815,9 @@ class ZovoCardSupplier:
                 # buy the full plan for it (staff refund or retry later)
                 return Result(Outcome.FATAL, error_code="upgrade_unavailable", **seen)
             else:
-                blocked = _account_problem(pf)
+                blocked = (
+                    dr.credit_problem(pf) if dr.is_credit_plan(spec.plan) else _account_problem(pf)
+                )
                 if blocked is not None:  # support can explain these; nothing is sent
                     return Result(Outcome.FATAL, error_code=blocked, **seen)
                 over = await self._quote_problem(spec, pf, job)
@@ -1893,6 +1909,8 @@ class ZovoCardSupplier:
             quote = dr.half_quote(pf, spec.plan)
         catalog = await self.plans(spec.product)
         entry = catalog.registry.get(spec.plan)
+        if quote is None and dr.is_credit_plan(spec.plan):
+            quote = _catalogue_quote(spec, entry)
         if quote is None:
             if (
                 spec.product in dr.USD_PRODUCTS
@@ -2430,6 +2448,17 @@ def _order_cost(order: Mapping[str, Any]) -> Money | None:
         if isinstance(v, int) and not isinstance(v, bool) and v >= 0:
             return Money((Decimal(v) / 100).quantize(Decimal("0.01")), "USD")
     return None
+
+
+def _catalogue_quote(
+    spec: dr.DirectSpec, entry: RegistryEntry | None
+) -> tuple[int, str, int] | None:
+    """Codex credits cost every account the same: when the preflight does not price them, the
+    registry's own amount is the price - but only in the currency the order pays in."""
+    if entry is None or entry.checkout_currency != spec.currency or not entry.checkout_amount_minor:
+        return None
+    cur = entry.checkout_currency
+    return entry.checkout_amount_minor, cur, dr.minor_exponent(cur)
 
 
 ORDER_LIST_MAX_PAGES = 50  # 5000 orders: beyond that a "not found" would be a guess

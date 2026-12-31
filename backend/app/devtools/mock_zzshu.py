@@ -102,7 +102,7 @@ def create_mock_zzshu(state: MockZzshu | None = None) -> Starlette:
             or not isinstance(card["expYear"], int)
             or card["expYear"] < 2000
             or not re.fullmatch(r"[0-9]{3,4}", str(card["cvv"]))
-            or body.get("planType") not in ("go", "plus", "pro5", "pro20")
+            or body.get("planType") not in ("go", "plus", "pro5", "pro20", "codex")
             or body.get("region") not in ("PH", "US", "EG", "CL")
         ):
             return err(400, 40020, "bad parameters")
@@ -112,6 +112,8 @@ def create_mock_zzshu(state: MockZzshu | None = None) -> Starlette:
             "order_no": str(n),
             "plan_type": body["planType"],
             "region": body["region"],
+            # the vendor's own default when the size is left out
+            "credits": body.get("creditQuantity", 500) if body["planType"] == "codex" else None,
             "email": (tok.get("user") or {}).get("email"),
             "polls": 0,
             "card": card,
@@ -151,7 +153,11 @@ def create_mock_zzshu(state: MockZzshu | None = None) -> Starlette:
                     "region": o["region"],
                     "card_key": str(body.get("cardKey")),
                     "email": o["email"],
-                    "is_subscription_cancelled": 1 if status == "success" else 0,
+                    # credits never touch the renewal: 0 is the expected answer there
+                    "is_subscription_cancelled": 1
+                    if status == "success" and o["credits"] is None
+                    else 0,
+                    **({"credit_quantity": o["credits"]} if o["credits"] is not None else {}),
                     "status": status,
                     "failure_reason": mock.failure_reason if status == "failed" else None,
                     # like the real reply: the full card number and the session come back

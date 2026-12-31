@@ -33,8 +33,11 @@ log = logging.getLogger("app.procurement.preflight")
 AAD_PREFIX = "preflight:"
 RECHECK_AFTER_S = 1.0
 BLOCK_REASONS = frozenset(
-    {"session_invalid", "plan_active", "purchase_not_yet", "account_blocked", "upgrade_unavailable"}
-)
+    {
+        "session_invalid", "plan_active", "purchase_not_yet", "account_blocked",
+        "upgrade_unavailable", "plan_required",
+    }
+)  # fmt: skip
 
 
 @dataclass(frozen=True)

@@ -310,8 +310,8 @@ const zhCN: WebMessages = {
   direct: {
     shareWithSupport: '如果开通失败，允许客服查看此会话以排查原因。会话加密保存，最多 72 小时，每次查看都会记录。',
     title: '关联你的账号',
-    lead: '此套餐将直接开通到你自己的账号。为此我们需要使用一次你的账号会话内容。',
-    how1: '请在电脑（Mac 或 Windows）上使用 Chrome，最好新开一个无痕窗口，用邮箱和密码登录需要开通套餐的账号（不要用通行密钥，也不要用手机）。',
+    lead: '商品将直接充入你自己的账号。为此我们需要使用一次你的账号会话内容。',
+    how1: '请在电脑（Mac 或 Windows）上使用 Chrome，最好新开一个无痕窗口，用邮箱和密码登录需要充值的账号（不要用通行密钥，也不要用手机）。',
     how1gemini: '请在电脑上使用 Chrome，登录需要开通套餐的 Google 账号，并安装商品详情中给出的 Cookie 导出扩展。',
     how2gemini: '在该浏览器中打开 google.com，点击扩展并导出该账号的 Cookie（扩展的「导出」/「复制为 JSON」按钮）。',
     how2gpt: '点击下方按钮，页面会在新标签页打开；全选页面显示的内容并复制。',
@@ -341,7 +341,7 @@ const zhCN: WebMessages = {
     preflight: {
       title: '账号检测',
       checking: '正在检测您的账号…',
-      passed: '账号检测通过，可以开通此套餐',
+      passed: '账号检测通过，可以下单',
       sameSession: '这与刚才被拒绝的是同一份会话，结果不会改变。请在该账号所在网站（例如 chatgpt.com）先退出登录，再重新登录，刷新会话页面后复制新的内容。您尚未被扣款。',
       planActive: '该账号已有生效中的 {plan} 套餐，暂时无法开通此套餐。您尚未被扣款。',
       buyFrom: '{account} 的 {plan} 套餐有效期至 {date}，到期后才能再次购买同类套餐。这不是账号问题，您也没有被扣款。现在可以购买更高的套餐（Pro），系统会按升级处理。',
@@ -362,6 +362,7 @@ const zhCN: WebMessages = {
     orderTitle: '你的账号',
     account: '账号',
     accountPending: '正在核对',
+    codexCredits: 'Codex 额度 {n}',
     plan: '套餐',
     status: '状态',
     state: {

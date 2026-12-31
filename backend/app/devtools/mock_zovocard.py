@@ -137,6 +137,18 @@ def _plan(key: str, label: str, currency: str, expected: int, *, enabled: Any = 
     }
 
 
+# Codex credits as the vendor lists them (read live 2026-12-31): the plan is bounded in USD while
+# the registry prices it in PHP. On sale with ``scenarios`` / ``full`` only.
+MOCK_CREDITS = (("credit250", 1000, 56500), ("credit500", 2000, 113000))
+
+
+def _credit_plan(key: str, usd_minor: int) -> dict[str, Any]:
+    row = _plan(key, key, "USD", usd_minor)
+    row.update(flow="credit", minAmountMinor=int(usd_minor * 0.8), minBalanceBufferUsdMinor=200)
+    row["maxAmountMinor"] = int(usd_minor * 1.2)
+    return row
+
+
 def _reg(key: str, product: str, acc: str, currency: str, amount: int, **extra: Any) -> dict:
     row = {
         "key": key,
@@ -257,6 +269,14 @@ def plans_fixture(product: str, scenarios: bool = False, full: bool = False) -> 
             credit,
         ]
         regions = [{"country": c, "currency": cur} for c, cur in MOCK_GPT_REGIONS]
+        if full or scenarios:
+            registry.remove(credit)
+            for key, usd, php in MOCK_CREDITS:
+                plans[key] = _credit_plan(key, usd)
+                registry.append(
+                    _reg(key, "gpt", key, "PHP", php, funding="fx_worst",
+                         offshore_countries=["CL", "EG", "JP", "US"])
+                )  # fmt: skip
         if full:
             plans["pro_20x"]["enabled"] = True
             for key, label, amount in FULL_GPT_EXTRA:
@@ -411,6 +431,7 @@ class MockZovo:
     renewal_status: str = "success"
     reject_sessions: bool = False  # every session is refused (it stopped working after checkout)
     direct_quote_error: str = ""  # a non-empty quote_error on the preflight
+    direct_quote_credits: bool = False  # True: the preflight also prices ``credit*`` keys
     direct_half_eligible: bool = True  # False: the preflight quotes no ``*_half`` plan
     direct_cancelled: int = 0
     # card modes (issue #29): ``card-pool/schedule`` preview, card rules, usage reset
@@ -722,6 +743,8 @@ def create_mock_zovocard(state: MockZovo | None = None) -> Starlette:
             for row in plans_fixture(prod, mock.scenarios, mock.catalog_full)["registry"]:
                 if row["key"].endswith("_half") and not mock.direct_half_eligible:
                     continue
+                if row["is_credit"] and not mock.direct_quote_credits:
+                    continue
                 if row["checkout_amount_minor"]:
                     q_cur, q_minor, q_exp = (
                         row["checkout_currency"],
@@ -839,6 +862,13 @@ def create_mock_zovocard(state: MockZovo | None = None) -> Starlette:
         if not _credential_ok(cred):
             return JSONResponse(
                 {"code": 400, "error_code": "GPT_SESSION_INVALID", "msg": "bad session"}, 400
+            )
+        account = _session_account(cred["session"]) if mock.catalog_full else {}
+        holds = account.get("plan") or mock.direct_current_plan
+        if row["requires_active_subscription"] and holds == "free":
+            return JSONResponse(
+                {"code": 400, "error_code": "GPT_CREDIT_REQUIRES_SUBSCRIPTION", "msg": "no plan"},
+                400,
             )
         token = body.get("preflight_token")
         live = mock.direct_tokens.pop(token, None) if isinstance(token, str) else None

@@ -56,7 +56,11 @@ log = logging.getLogger("app.suppliers.zzshu")
 # our ZovoCard plan key -> zzshu ``planType``. Upgrades are sold at full price (owner rule), so the
 # ``plus_to_5x`` / ``to_20x`` upgrade types are never used; plus_half, pro_50x are not sold here
 # (``half_price_check`` only reads plus_half eligibility, ADR-060).
-PLAN_TYPES: dict[str, str] = {"go": "go", "plus": "plus", "pro_5x": "pro5", "pro_20x": "pro20"}
+PLAN_TYPES: dict[str, str] = {
+    "go": "go", "plus": "plus", "pro_5x": "pro5", "pro_20x": "pro20",
+    # Codex credits (owner 2026-12-31): one type for every size, ``creditQuantity`` names the size
+    **dict.fromkeys(dr.CREDIT_PLANS, "codex"),
+}  # fmt: skip
 REGIONS: tuple[str, ...] = ("PH", "US", "EG", "CL")  # JP is not offered by zzshu
 POINTS_TTL_S = 60.0
 STATUS_RECHECK_S = 2.5  # docs: confirm a first ``failed`` after 2-3 s
@@ -80,6 +84,7 @@ class ZzshuSpec:
     plan: str  # our plan key (``plus``)
     plan_type: str  # zzshu planType (``plus``, ``pro5`` ...)
     region: str
+    credits: int | None = None  # Codex credits: how many (``creditQuantity``)
 
 
 # the submit pass that only opened the dedicated card (the engine re-leases the job at once)
@@ -102,7 +107,7 @@ def zzshu_spec(offer: OfferSpec) -> ZzshuSpec | None:
         return None
     if not isinstance(region, str) or region not in REGIONS:
         return None
-    return ZzshuSpec(plan, PLAN_TYPES[plan], region)
+    return ZzshuSpec(plan, PLAN_TYPES[plan], region, dr.CREDIT_PLANS.get(plan))
 
 
 def _picked_card(params: Mapping[str, Any]) -> str | None:
@@ -336,6 +341,8 @@ class ZzshuSupplier:
             "planType": spec.plan_type,
             "region": spec.region,
         }
+        if spec.credits is not None:  # never left out: the vendor's own default is 500
+            body["creditQuantity"] = spec.credits
         del rd, session
         try:
             resp = await self.client.request("POST", "/orders/direct", json_body=body, creates=True)
@@ -453,6 +460,8 @@ class ZzshuSupplier:
             return Result(Outcome.AMBIGUOUS, error_code="malformed_order", upstream_ref=ref)
         if st.plan_type is not None and st.plan_type != spec.plan_type:
             return Result(Outcome.FATAL, error_code="order_mismatch", upstream_ref=ref)
+        if spec.credits is not None and st.credits not in (None, spec.credits):
+            return Result(Outcome.FATAL, error_code="order_mismatch", upstream_ref=ref)
         mask = mask_email(st.email) or job.account_mask
         if job.account_mask and mask and job.account_mask != mask:
             return Result(Outcome.AMBIGUOUS, error_code="order_mismatch", upstream_ref=ref)
@@ -488,7 +497,9 @@ class ZzshuSupplier:
                 "card_frozen": getattr(leftover, "frozen", False),
             }
         if st.status == "success":
-            detail = "completed" if st.cancelled else "completed:renew_unconfirmed"
+            # credits leave the buyer's own plan and its renewal alone: nothing to confirm
+            done = st.cancelled or spec.credits is not None
+            detail = "completed" if done else "completed:renew_unconfirmed"
             text = "----".join((f"gpt/{spec.plan}", mask or "-", st.order_no or ref))
             return Result(Outcome.OK, detail=detail, secrets=(text,), **common, **sweep)
         if st.status == "failed":
@@ -517,6 +528,7 @@ class ZzshuSupplier:
             email=data.get("email") if isinstance(data.get("email"), str) else None,
             plan_type=plan_type if isinstance(plan_type, str) else None,
             order_no=_NO_RE.sub("", str(no))[:40] if no is not None else None,
+            credits=_int(data.get("credit_quantity")),
         )
         del data, resp  # the reply carried the full card number and the session
         return st
@@ -537,6 +549,7 @@ class _Status:
     email: str | None
     plan_type: str | None
     order_no: str | None
+    credits: int | None = None
 
 
 def _refused(exc: SupplierError) -> Result:

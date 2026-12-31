@@ -118,8 +118,11 @@ PREFLIGHT_LIMIT = (12, 600)  # account pre-checks per buyer per 10 minutes (each
 # in procurement). The buyer pasted this account's session a moment ago, so its own plan state is
 # no secret to them; the per-buyer budget bounds its use as an oracle on other sessions.
 PREFLIGHT_BLOCKS = frozenset(
-    {"session_invalid", "plan_active", "purchase_not_yet", "account_blocked", "upgrade_unavailable"}
-)
+    {
+        "session_invalid", "plan_active", "purchase_not_yet", "account_blocked",
+        "upgrade_unavailable", "plan_required",
+    }
+)  # fmt: skip
 _ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T[0-9:.+Z-]{4,32}$")
 _MONEY_RE = re.compile(r"^\d{1,7}(\.\d{1,4})?$")
 
@@ -164,8 +167,9 @@ async def preflight(
     preflight, read by procurement with the session sealed for this one call (AAD
     ``preflight:<nonce>``; nothing is stored). Returns the seal marked ``passed``; otherwise raises
     ``preflight_<reason>`` (422: ``session_invalid`` / ``plan_active`` / ``purchase_not_yet`` /
-    ``account_blocked``) or ``preflight_unavailable`` (503: procurement or the vendor could not
-    answer; fail closed, the buyer tries again). A refusal is audited (reason only).
+    ``plan_required`` / ``account_blocked``) or ``preflight_unavailable`` (503: procurement or the
+    vendor could not answer; fail closed, the buyer tries again). A refusal is audited (reason
+    only).
 
     ``key`` (:func:`precheck.key`): the check that already ran, or is running, for this very buyer,
     product and session answers this call too (issue #191). ``None`` always asks the vendor."""
