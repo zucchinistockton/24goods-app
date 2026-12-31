@@ -1,4 +1,4 @@
-/** ADR-057: staff API of the SMS-code (HeroSMS) delivery mode. */
+/** ADR-057, ADR-088: staff API of the SMS-code delivery mode. */
 import { seg, type ApiClient } from '@24goods/shared'
 
 export interface SmsRoute {
@@ -24,6 +24,7 @@ export interface SmsParams {
 export interface SmsSupplier {
   id: string
   code: string
+  label: string
   env: string
   enabled: boolean
   health: string
@@ -38,6 +39,7 @@ export interface SmsStatus {
 export interface SmsConfig {
   configured: boolean
   supplier_id: string | null
+  backup_supplier_id: string | null
   enabled: boolean
   params: SmsParams
   status: SmsStatus | null
@@ -46,11 +48,13 @@ export interface SmsConfig {
 }
 export interface SmsConfigInput {
   supplier_id: string
+  backup_supplier_id: string | null
   enabled: boolean
   params: SmsParams
 }
 export interface SmsAttemptRow {
   seq: number
+  supplier: string
   country: number | string
   operator: string | null
   phone: string
@@ -73,6 +77,7 @@ export interface SmsOrderInfo {
   attempts: SmsAttemptRow[]
 }
 export interface SmsRouteStat {
+  supplier: string
   country: number | string
   numbers: number
   codes: number
@@ -97,7 +102,7 @@ export interface SmsStats {
   }
 }
 
-/** Known HeroSMS country ids (hints only; any id is accepted). */
+/** Known country ids (hints only; any id is accepted). They are HeroSMS's; SMSPool knows these five. */
 export const SMS_COUNTRY_HINTS: Record<number, string> = { 182: 'Japan', 52: 'Thailand', 187: 'USA', 16: 'UK', 6: 'Indonesia' }
 
 export function createSmsApi(c: ApiClient) {

@@ -25,6 +25,8 @@ class SmsProduct(Base):
     tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"))
     product_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("products.id"), unique=True)
     supplier_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("suppliers.id"))
+    # ADR-088: asked when the main one has no number, no balance or does not answer
+    backup_supplier_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("suppliers.id"))
     enabled: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     params: Mapped[dict[str, Any]] = mapped_column(default=dict)
     last_check_ok: Mapped[bool | None] = mapped_column(Boolean)

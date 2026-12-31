@@ -3,22 +3,25 @@
 The rows hold no secrets: supplier credentials live in the procurement process environment.
 "Test connection" asks the procurement process (internal network, ``APP_PROCUREMENT_TOKEN``)
 to run a read-only probe, the way the API asks delivery to reveal codes; the API never sees a
-supplier API secret. Every change is audited.
+supplier API secret. Every change is audited. SMSPool's webhook is set up here too (ADR-088): the
+address to enter there, and the signing secret, sealed and write-only.
 """
 
 from __future__ import annotations
 
 import uuid
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Literal
 
 import httpx
 from fastapi import APIRouter, Depends, Request
 from pydantic import BaseModel, Field
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import secretbox
 from app.core.audit import audit
 from app.core.deps import client_ip, get_db, get_res
 from app.core.errors import (
@@ -33,14 +36,16 @@ from app.core.errors import (
 from app.core.ratelimit import enforce
 from app.core.resources import Resources
 from app.core.security import verify_password
-from app.models import SupplierAccount, Tenant, User
+from app.models import SupplierAccount, SupplierWebhookEvent, Tenant, User
 from app.modules.admin.payment_gateways import session_admin
 from app.modules.auth import confirm
+from app.modules.webhooks import SMSPOOL_PATH, SMSPOOL_SECRET
 from app.suppliers.base import clean_detail, supplier_code_problem
+from app.suppliers.smspool import webhook as pool_hook
 
 router = APIRouter(prefix="/admin/suppliers", tags=["admin"])
 
-Adapter = Literal["zovocard", "zzshu", "vmcardio", "herosms", "mock", "manual"]
+Adapter = Literal["zovocard", "zzshu", "vmcardio", "herosms", "smspool", "mock", "manual"]
 Env = Literal["sandbox", "production"]
 AMOUNT_RE = r"^[0-9]{1,9}(\.[0-9]{1,2})?$"
 DEV_ENVS = ("dev", "test")
@@ -124,7 +129,7 @@ async def platform_admin(
 
 
 def _adapters(res: Resources) -> list[str]:
-    base = ["zovocard", "zzshu", "vmcardio", "herosms", "manual"]
+    base = ["zovocard", "zzshu", "vmcardio", "smspool", "herosms", "manual"]
     return [*base, "mock"] if res.settings.env in DEV_ENVS else base
 
 
@@ -395,3 +400,92 @@ async def reset_breaker(
     await db.commit()
     await db.refresh(row)
     return _view(row)
+
+
+# ------------------------------------------------------------------ SMSPool webhook (ADR-088)
+class WebhookIn(BaseModel):
+    """``secret`` = the signing secret SMSPool shows; null removes it."""
+
+    secret: str | None = Field(default=None, max_length=256, repr=False)
+
+
+async def _webhook_view(
+    db: AsyncSession, res: Resources, tid: uuid.UUID, sid: uuid.UUID
+) -> dict[str, Any]:
+    """The address to enter at the supplier and what arrived there; never the secret."""
+    seen = (
+        await db.execute(
+            select(
+                func.max(SupplierWebhookEvent.received_at).filter(
+                    SupplierWebhookEvent.kind == pool_hook.TEST
+                ),
+                func.max(SupplierWebhookEvent.received_at).filter(
+                    SupplierWebhookEvent.kind != pool_hook.TEST
+                ),
+                func.count().filter(
+                    SupplierWebhookEvent.received_at
+                    >= datetime.now(timezone.utc) - timedelta(hours=24)
+                ),
+            ).where(SupplierWebhookEvent.tenant_id == tid, SupplierWebhookEvent.supplier_id == sid)
+        )
+    ).one()
+    saved = (await secretbox.status(db, tid))[SMSPOOL_SECRET]
+    return {
+        "url": res.settings.public_base_url.rstrip("/") + SMSPOOL_PATH,
+        "secret": saved,
+        "last_test_at": _iso(seen[0]),
+        "last_event_at": _iso(seen[1]),
+        "events_24h": int(seen[2] or 0),
+    }
+
+
+async def _smspool(db: AsyncSession, tid: uuid.UUID, supplier_id: uuid.UUID) -> SupplierAccount:
+    row = await _get(db, tid, supplier_id)
+    if row.adapter != "smspool":
+        raise NotFound("This supplier has no webhook to set up here")
+    return row
+
+
+@router.get("/{supplier_id}/webhook")
+async def get_webhook(
+    supplier_id: uuid.UUID,
+    admin: User = Depends(platform_admin),
+    db: AsyncSession = Depends(get_db),
+    res: Resources = Depends(get_res),
+) -> dict:
+    row = await _smspool(db, admin.tenant_id, supplier_id)
+    return await _webhook_view(db, res, admin.tenant_id, row.id)
+
+
+@router.put("/{supplier_id}/webhook")
+async def put_webhook(
+    supplier_id: uuid.UUID,
+    body: WebhookIn,
+    request: Request,
+    admin: User = Depends(platform_admin),
+    db: AsyncSession = Depends(get_db),
+    res: Resources = Depends(get_res),
+) -> dict:
+    """Write-only: the secret is sealed like the other stored secrets and never returned."""
+    await enforce(res.redis, "supplier:config", str(admin.id), 30, 3600)
+    row = await _smspool(db, admin.tenant_id, supplier_id)
+    secret = body.secret.strip() if body.secret is not None else None
+    if secret is not None and not pool_hook.SECRET_RE.fullmatch(secret):
+        raise Validation("The signing secret starts with whsec_", code="webhook_secret")
+    await confirm.require(
+        request, db, res, admin, "supplier.webhook",
+        [confirm.line("name", row.code), confirm.line("clear", secret is None)],
+    )  # fmt: skip
+    await secretbox.set_secret(db, res.settings, admin.tenant_id, SMSPOOL_SECRET, secret, admin.id)
+    await audit(
+        db,
+        tenant_id=admin.tenant_id,
+        action="supplier.webhook_secret_set",
+        actor_id=admin.id,
+        actor_role=admin.role,
+        target=f"supplier:{row.id}",
+        detail={"cleared": secret is None},
+        ip=client_ip(request),
+    )
+    await db.commit()
+    return await _webhook_view(db, res, admin.tenant_id, supplier_id)

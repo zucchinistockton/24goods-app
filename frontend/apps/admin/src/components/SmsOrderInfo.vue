@@ -35,6 +35,7 @@ const at = (s: string | null) => (s ? formatDateTime(s, locale.value) : '–')
       <p v-else class="muted small">{{ t('sms.noSession') }}</p>
       <el-table v-if="info.attempts.length" :data="info.attempts" size="small">
         <el-table-column prop="seq" label="#" width="44" />
+        <el-table-column prop="supplier" :label="t('sms.supplier')" width="90" />
         <el-table-column prop="country" :label="t('sms.country')" width="80" />
         <el-table-column prop="phone" :label="t('sms.phone')" min-width="110" />
         <el-table-column prop="cost" :label="t('sms.cost')" width="70" />

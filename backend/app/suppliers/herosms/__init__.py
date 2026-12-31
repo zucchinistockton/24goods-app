@@ -2,12 +2,11 @@
 
 from app.suppliers.herosms.client import (
     PRODUCTION_BASE_URL,
-    Activation,
     HeroSmsClient,
     HeroSmsConfig,
-    SmsError,
 )
 from app.suppliers.herosms.supplier import HeroSmsSupplier
+from app.suppliers.sms import Activation, SmsError
 
 __all__ = [
     "PRODUCTION_BASE_URL",

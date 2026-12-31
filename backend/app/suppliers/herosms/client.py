@@ -17,12 +17,13 @@ import logging
 import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any
 
 import httpx
 
-from app.suppliers.base import Outcome, SupplierError, clean_detail
+from app.suppliers.base import Outcome, clean_detail
+from app.suppliers.sms import Activation, Look, SmsError, money
 from app.suppliers.zovocard.client import ProductionWriteBlocked
 
 log = logging.getLogger("app.suppliers.herosms")
@@ -31,22 +32,6 @@ PRODUCTION_BASE_URL = "https://hero-sms.com"
 MAX_BODY = 1024 * 1024
 PAGE = 25  # the API's maximum page size
 _CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,40}$")
-# finished activation statuses (ActivationHistoryStatus): done / cancelled / refunded
-FINISHED_STATUS = frozenset({6, 8, 10})
-
-
-class SmsError(SupplierError):
-    """A HeroSMS call failed; ``error_code`` is the provider's machine code or ``http_<n>``."""
-
-
-def money(v: Any) -> Decimal | None:
-    if v is None or isinstance(v, bool):
-        return None
-    try:
-        d = Decimal(str(v))
-    except (InvalidOperation, ValueError):
-        return None
-    return d if d.is_finite() and d >= 0 else None
 
 
 def _ts(v: Any) -> datetime | None:
@@ -57,26 +42,6 @@ def _ts(v: Any) -> datetime | None:
     except ValueError:
         return None
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
-
-
-@dataclass(frozen=True)
-class Activation:
-    """One rented number as the provider reports it. ``codes`` are plaintext: the caller seals
-    the first one at once and never stores or logs them."""
-
-    upstream_id: str
-    phone: str
-    country: int | None
-    operator: str
-    price: Decimal | None
-    status: int | None
-    expires_at: datetime | None
-    codes: tuple[str, ...] = field(default=(), repr=False)
-    otp_total: int = 0  # codes the provider counted (the list may carry fewer than it counted)
-
-    @property
-    def finished(self) -> bool:
-        return self.status in FINISHED_STATUS
 
 
 def parse_activation(item: dict[str, Any]) -> Activation | None:
@@ -270,6 +235,9 @@ class HeroSmsClient:
                 if code:
                     out.append(code[:64])
         return tuple(out)
+
+    async def look(self, upstream_id: str) -> Look:
+        return Look(await self.codes(upstream_id))
 
     # ------------------------------------------------------------------ writes
     async def buy(

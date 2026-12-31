@@ -18,6 +18,7 @@ const api = createSmsApi(client)
 
 const cfg = ref<SmsConfig | null>(null)
 const supplierId = ref('')
+const backupId = ref('')
 const enabled = ref(false)
 const params = ref<SmsParams | null>(null)
 const stats = ref<SmsStats | null>(null)
@@ -42,6 +43,7 @@ async function load() {
     const c = await api.config(props.productId)
     cfg.value = c
     supplierId.value = c.supplier_id ?? c.suppliers.find((s) => s.enabled)?.id ?? ''
+    backupId.value = c.backup_supplier_id ?? ''
     enabled.value = c.enabled
     params.value = JSON.parse(JSON.stringify(c.params)) as SmsParams
     stats.value = await api.stats(7).catch(() => null)
@@ -62,9 +64,18 @@ async function save() {
     bad.value = 'supplier'
     return
   }
+  if (backupId.value === supplierId.value) {
+    bad.value = 'backup'
+    return
+  }
   saving.value = true
   try {
-    const c = await api.save(props.productId, { supplier_id: supplierId.value, enabled: enabled.value, params: params.value })
+    const c = await api.save(props.productId, {
+      supplier_id: supplierId.value,
+      backup_supplier_id: backupId.value || null,
+      enabled: enabled.value,
+      params: params.value,
+    })
     cfg.value = c
     ElMessage.success(t('common.saved'))
   } catch (e) {
@@ -76,9 +87,11 @@ async function save() {
 const statusText = computed(() => {
   const s = cfg.value?.status
   if (!s) return ''
-  if (s.ok) return t('sms.statusOk', { n: s.stock ?? '–' })
+  if (s.ok) return t(s.reason === 'on_backup' ? 'sms.statusBackup' : 'sms.statusOk', { n: s.stock ?? '–' })
   return s.reason && te(`sms.reason.${s.reason}`) ? t(`sms.reason.${s.reason}`) : (s.reason ?? t('sms.statusBad'))
 })
+const name = (s: SmsConfig['suppliers'][number]) =>
+  `${s.label || s.code} (${s.env})${s.balance == null ? '' : ` · ${Number(s.balance).toFixed(2)} USD`}${s.enabled ? '' : ` - ${t('sms.disabled')}`}`
 const close = () => emit('update:modelValue', false)
 </script>
 
@@ -88,7 +101,7 @@ const close = () => emit('update:modelValue', false)
       <template v-if="cfg && p">
         <el-alert
           v-if="cfg.status"
-          :type="cfg.status.ok ? 'success' : 'warning'"
+          :type="cfg.status.ok && !cfg.status.reason ? 'success' : 'warning'"
           :closable="false"
           show-icon
           :title="statusText"
@@ -98,8 +111,14 @@ const close = () => emit('update:modelValue', false)
         <el-form label-position="top" class="sms-form" @submit.prevent="save">
           <el-form-item :label="t('sms.supplier')" :error="bad === 'supplier' ? t('sms.pickSupplier') : ''">
             <el-select v-model="supplierId" :placeholder="t('sms.pickSupplier')">
-              <el-option v-for="s in cfg.suppliers" :key="s.id" :value="s.id" :label="`${s.code} (${s.env})${s.enabled ? '' : ' - ' + t('sms.disabled')}`" />
+              <el-option v-for="s in cfg.suppliers" :key="s.id" :value="s.id" :label="name(s)" />
             </el-select>
+          </el-form-item>
+          <el-form-item :label="t('sms.backup')" :error="bad === 'backup' ? t('sms.badBackup') : ''">
+            <el-select v-model="backupId" clearable :placeholder="t('sms.noBackup')" data-test="sms-backup">
+              <el-option v-for="s in cfg.suppliers.filter((x) => x.id !== supplierId)" :key="s.id" :value="s.id" :label="name(s)" />
+            </el-select>
+            <div class="muted small">{{ t('sms.backupHint') }}</div>
           </el-form-item>
           <el-form-item :label="t('sms.enabled')">
             <el-switch v-model="enabled" data-test="sms-enabled" />
@@ -135,6 +154,7 @@ const close = () => emit('update:modelValue', false)
             {{ t('sms.successRate', { rate: percent(stats.sessions.success_rate), ok: stats.sessions.delivered, bad: stats.sessions.failed }) }}
           </p>
           <el-table :data="stats.routes" size="small" :empty-text="t('common.empty')" data-test="sms-stats">
+            <el-table-column prop="supplier" :label="t('sms.supplier')" min-width="90" />
             <el-table-column prop="country" :label="t('sms.country')" min-width="90" />
             <el-table-column prop="numbers" :label="t('sms.numbers')" width="80" />
             <el-table-column prop="codes" :label="t('sms.codes')" width="70" />

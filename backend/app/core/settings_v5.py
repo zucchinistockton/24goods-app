@@ -23,6 +23,7 @@ SECRET_NAMES = (
     "smtp_password",
     "telegram_bot_token",
     "cloudflare_saas_token",
+    "smspool_webhook_secret",  # ADR-088: set on the supplier page, not in the settings
 )
 
 # Actions Turnstile can protect (review-v5 §5.1)

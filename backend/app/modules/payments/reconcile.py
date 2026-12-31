@@ -852,35 +852,43 @@ async def alert_supplier_breakers(res: Resources, db: AsyncSession, tid: uuid.UU
 
 WALLET_ALERT_EVERY_H = 6
 WALLET_FRESH = timedelta(hours=2)
+SMS_WALLET_ALERT = Decimal(3)  # ADR-088: about five numbers; these accounts get small top-ups
 
 
 async def alert_wallet_low(res: Resources, db: AsyncSession, tid: uuid.UUID, now: datetime) -> int:
     """ADR-049 (owner 2026-11-21): a ZovoCard / vmcardio production wallet below
     ``wallet_alert_usd`` (tenant funding settings, USD 60 by default) raises one staff alert per
     6 hours while it stays low. Reads the balance procurement last recorded (fresh within 2 h);
-    ``0`` switches it off."""
+    ``0`` switches it off. SMS suppliers have a fixed low limit; an account that was never topped
+    up (balance 0) raises nothing."""
     from app.core import funding as fs
     from app.core import notify_tg
     from app.models import SupplierAccount, Tenant
+    from app.suppliers.sms import SMS_ADAPTERS
 
     raw = await db.scalar(select(Tenant.funding_settings).where(Tenant.id == tid))
-    limit = Decimal(str(fs.normalize(raw)["wallet_alert_usd"]))
+    cards = Decimal(str(fs.normalize(raw)["wallet_alert_usd"]))
     rows = (
         []
-        if limit <= 0
+        if cards <= 0
         else list(
             (
                 await db.execute(
-                    select(SupplierAccount.id, SupplierAccount.code, SupplierAccount.last_balance)
+                    select(
+                        SupplierAccount.id,
+                        SupplierAccount.code,
+                        SupplierAccount.adapter,
+                        SupplierAccount.last_balance,
+                    )
                     .where(
                         SupplierAccount.tenant_id == tid,
-                        SupplierAccount.adapter.in_(("zovocard", "vmcardio")),
+                        SupplierAccount.adapter.in_(("zovocard", "vmcardio", *SMS_ADAPTERS)),
                         SupplierAccount.env == "production",
                         SupplierAccount.enabled.is_(True),
                         SupplierAccount.last_balance.is_not(None),
                         SupplierAccount.last_balance_at >= now - WALLET_FRESH,
                     )
-                    .limit(5)
+                    .limit(10)
                 )
             ).all()
         )
@@ -888,8 +896,10 @@ async def alert_wallet_low(res: Resources, db: AsyncSession, tid: uuid.UUID, now
     await db.rollback()
     n = 0
     bucket = f"{now:%Y%m%d}{now.hour // WALLET_ALERT_EVERY_H}"
-    for sid, code, bal in rows:
-        if bal is None or Decimal(bal) >= limit:
+    for sid, code, adapter, bal in rows:
+        is_sms = adapter in SMS_ADAPTERS
+        limit = SMS_WALLET_ALERT if is_sms else cards
+        if bal is None or Decimal(bal) >= limit or (is_sms and Decimal(bal) <= 0):
             continue
         n += 1
         notify_tg.notify_bg(
@@ -903,7 +913,7 @@ async def alert_wallet_low(res: Resources, db: AsyncSession, tid: uuid.UUID, now
                     balance=f"{Decimal(bal):.2f}",
                     limit=f"{limit:.0f}",
                 ),
-                notify_tg.T("proc.wallet_low_hint"),
+                notify_tg.T("proc.sms_wallet_hint" if is_sms else "proc.wallet_low_hint"),
             ],
             link=notify_tg.admin_link(res, "procurement"),
             once=(f"wallet_low:{sid}:{bucket}", WALLET_ALERT_EVERY_H * 3600),

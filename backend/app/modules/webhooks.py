@@ -6,6 +6,9 @@ it) -> masked whitelist payload -> ``INSERT ... ON CONFLICT DO NOTHING`` into su
 ``supplier.event`` outbox row -> 200 fast. A webhook never fulfils anything by itself: the
 procurement engine re-queries the supplier first. The API holds only the webhook signing
 secrets, never a supplier API secret. Bad signature: 401 with no detail.
+
+SMSPool (ADR-088) differs in two points: its signing secret is saved in the console (encrypted, like
+the mail password), and the event wakes procurement directly instead of through the outbox.
 """
 
 from __future__ import annotations
@@ -17,13 +20,14 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+import httpx
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import JSONResponse
 from sqlalchemy import func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.core import notify_tg
+from app.core import notify_tg, secretbox
 from app.core.audit import audit
 from app.core.deps import client_ip, get_db, get_res
 from app.core.ratelimit import hit
@@ -31,6 +35,7 @@ from app.core.resources import Resources
 from app.models import Order, Outbox, ProcurementJob, SupplierAccount, SupplierWebhookEvent, Tenant
 from app.modules.realtime.publish import publish, staff_channel
 from app.suppliers.base import WebhookRejected
+from app.suppliers.smspool import webhook as pool_hook
 from app.suppliers.vmcardio import webhook as vm_hook
 from app.suppliers.zovocard.webhook import MAX_BODY, normalise, verify_signature
 
@@ -39,6 +44,9 @@ log = logging.getLogger("app.webhooks")
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 ZOVOCARD_PATH = "/api/v1/webhooks/zovocard"
 VMCARDIO_PATH = "/api/v1/webhooks/vmcardio"
+SMSPOOL_PATH = "/api/v1/webhooks/smspool"
+SMSPOOL_SECRET = "smspool_webhook_secret"  # noqa: S105 (its name in tenant_secrets)
+PUSH_TIMEOUT_S = 2.0  # SMSPool waits five seconds for our answer
 PER_IP_PER_MIN = 300
 GLOBAL_PER_MIN = 600  # vmcardio: every address together
 
@@ -249,6 +257,22 @@ async def zovocard_webhook(
     return Response(status_code=200)
 
 
+async def _read_body(request: Request, limit: int) -> bytes | None:
+    """The raw body, or None when it is larger than ``limit``."""
+    declared = request.headers.get("content-length")
+    if declared is not None and (not declared.isdigit() or int(declared) > limit):
+        return None
+    # a chunked body has no declared length: read with a hard limit of our own
+    chunks: list[bytes] = []
+    size = 0
+    async for chunk in request.stream():
+        size += len(chunk)
+        if size > limit:
+            return None
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @router.post("/vmcardio", response_model=None)
 async def vmcardio_webhook(
     request: Request, db: AsyncSession = Depends(get_db), res: Resources = Depends(get_res)
@@ -265,18 +289,9 @@ async def vmcardio_webhook(
         allowed, _ = await hit(res.redis, "webhook:vmcardio:all", "-", GLOBAL_PER_MIN, 60)
     if not allowed:
         return Response(status_code=429)
-    declared = request.headers.get("content-length")
-    if declared is not None and (not declared.isdigit() or int(declared) > vm_hook.MAX_BODY):
+    raw = await _read_body(request, vm_hook.MAX_BODY)
+    if raw is None:
         return Response(status_code=413)
-    # a chunked body has no declared length: read with a hard limit of our own
-    chunks: list[bytes] = []
-    size = 0
-    async for chunk in request.stream():
-        size += len(chunk)
-        if size > vm_hook.MAX_BODY:
-            return Response(status_code=413)
-        chunks.append(chunk)
-    raw = b"".join(chunks)
     key = vm_hook.load_public_key(res.settings.vmcardio_webhook_public_key)
     if res.settings.vmcardio_webhook_public_key.strip() and key is None:
         log.error("vmcardio webhook: the configured public key is unreadable")
@@ -338,3 +353,95 @@ async def vmcardio_webhook(
         )
     await db.commit()
     return JSONResponse(ok)
+
+
+@router.post("/smspool", response_model=None)
+async def smspool_webhook(
+    request: Request, db: AsyncSession = Depends(get_db), res: Resources = Depends(get_res)
+) -> Response:
+    """ADR-088: SMSPool tells us that a number of ours got its code. The code in the body is dropped
+    here unread: this process only names the number to procurement, which reads the code from
+    SMSPool itself and seals it. So a forged or repeated message can deliver nothing.
+
+    Every event is stored once (id, kind, order id at the supplier). After the signature we always
+    answer 200: SMSPool switches a webhook off after 100 lost messages, and the poll reads every
+    number anyway."""
+    allowed, _ = await hit(
+        res.redis, "webhook:smspool", client_ip(request) or "-", PER_IP_PER_MIN, 60
+    )
+    if allowed:
+        allowed, _ = await hit(res.redis, "webhook:smspool:all", "-", GLOBAL_PER_MIN, 60)
+    if not allowed:
+        return Response(status_code=429)
+    raw = await _read_body(request, pool_hook.MAX_BODY)
+    if raw is None:
+        return Response(status_code=413)
+    tenant = await db.scalar(
+        select(Tenant.id).where(Tenant.id == request.state.tenant_id, Tenant.kind == "platform")
+    )
+    secret = (
+        await secretbox.get_secret(db, res.settings, tenant, SMSPOOL_SECRET) if tenant else None
+    )
+    if tenant is None or not secret:
+        log.warning("smspool webhook refused: no signing secret saved")
+        return Response(status_code=503)
+    if not pool_hook.verify_signature(raw, request.headers, secret):
+        log.warning("smspool webhook: bad signature")
+        return Response(status_code=401)
+    try:
+        ev = pool_hook.normalise(json.loads(raw))
+    except (ValueError, UnicodeDecodeError, RecursionError, WebhookRejected):
+        return Response(status_code=400)
+    del raw
+    supplier_id = await db.scalar(
+        select(SupplierAccount.id)
+        .where(SupplierAccount.tenant_id == tenant, SupplierAccount.adapter == "smspool")
+        .order_by(SupplierAccount.enabled.desc(), SupplierAccount.env, SupplierAccount.created_at)
+        .limit(1)
+    )
+    if supplier_id is None:
+        log.warning("smspool webhook: no smspool supplier on this tenant")
+        return Response(status_code=200)
+    payload = {"order_code": ev.order_code, "status": ev.status}
+    inserted = await db.scalar(
+        pg_insert(SupplierWebhookEvent)
+        .values(
+            id=uuid.uuid4(),
+            tenant_id=tenant,
+            supplier_id=supplier_id,
+            dedup_key=ev.event_id,
+            kind=ev.kind,
+            payload={k: v for k, v in payload.items() if v is not None},
+            processed_at=func.now(),  # no outbox row: procurement is told below
+        )
+        .on_conflict_do_nothing(index_elements=["supplier_id", "dedup_key"])
+        .returning(SupplierWebhookEvent.id)
+    )
+    await db.commit()
+    if inserted is not None and ev.order_code:
+        await _tell_procurement(res, tenant, supplier_id, ev.order_code)
+    return Response(status_code=200)
+
+
+async def _tell_procurement(
+    res: Resources, tenant: uuid.UUID, supplier_id: uuid.UUID, upstream_id: str
+) -> None:
+    """Best effort: when procurement is away, its poll finds the code after the restart."""
+    token = res.settings.procurement_token
+    if res.procurement is None or len(token) < 32:
+        return
+    try:
+        r = await res.procurement.post(
+            "/internal/sms/push",
+            json={
+                "tenant_id": str(tenant),
+                "supplier_id": str(supplier_id),
+                "upstream_id": upstream_id,
+            },
+            headers={"X-Internal-Token": token},
+            timeout=PUSH_TIMEOUT_S,
+        )
+        if r.status_code != 202:
+            log.warning("smspool webhook: procurement answered %s", r.status_code)
+    except httpx.HTTPError as exc:
+        log.warning("smspool webhook: procurement not reached (%s)", type(exc).__name__)

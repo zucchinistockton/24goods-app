@@ -1,10 +1,14 @@
-"""SMS verification codes (ADR-057, spec docs/research/sms-upstream-2026-11-27.md).
+"""SMS verification codes (ADR-057, spec docs/research/sms-upstream-2026-11-27.md; ADR-088).
 
 * ``on_requested``: ``procure.requested`` for an ``upstream_sms`` order creates its session
   (``ready``); nothing is bought until the buyer asks.
 * ``next_number``: the buyer's "Get number" / "Another number" (internal API). Holds the session
-  row lock while it talks to HeroSMS (cancel the current number, buy the next one).
-* ``run_sms_loop``: polls open numbers (every 3 s while one waits), seals the first code into
+  row lock while it talks to the supplier (cancel the current number, buy the next one). A
+  product has a main and a backup supplier: per country the main one is asked first, and one that
+  does not answer or has no money is left out.
+* ``push``: a signed webhook named one of our numbers: that number is read at once.
+* ``run_sms_loop``: polls open numbers (every 3 s while one waits, every 15 s at a supplier whose
+  webhook works), seals the first code into
   ``card_stock`` and emits ``procure.fulfilled``; cancels numbers without a code after
   ``number_wait_s``; fails sessions whose attempts / window / start time ran out
   (``procure.failed`` -> delivery holds the order for a manual refund); recomputes availability.
@@ -35,9 +39,9 @@ from app.models import CardStock, Order, Outbox, SmsAttempt, SmsProduct, SmsSess
 from app.procurement.context import ProcurementContext
 from app.procurement.service import SupplierRef, make_supplier
 from app.suppliers.base import Outcome, clean_detail
-from app.suppliers.herosms import Activation, HeroSmsSupplier, SmsError
 from app.suppliers.herosms import params as P
 from app.suppliers.registry import SupplierConfigError
+from app.suppliers.sms import SMS_ADAPTERS, Activation, SmsError, SmsSupplier
 
 log = logging.getLogger("app.procurement.sms")
 
@@ -50,8 +54,15 @@ LOST_AFTER_S = 1800  # a number unreadable this long after its wait is given up
 IDLE_POLL_S = 20.0
 REFRESH_S = 60.0
 STOCK_MAX = 99
-COOL = "rl:proc:sms:cool:{product}:{country}"
-STREAK = "rl:proc:sms:streak:{product}:{country}"
+COOL = "rl:proc:sms:cool:{product}:{supplier}:{country}"
+STREAK = "rl:proc:sms:streak:{product}:{supplier}:{country}"
+# did not answer or refused us: the other supplier goes first until this runs out (a readable
+# balance does not clear it: a supplier may answer reads and still fail every purchase)
+DOWN = "rl:proc:sms:down:{supplier}"
+DOWN_S = 120
+PUSH_POLL_S = 15.0  # safety net behind a working webhook
+PUSH_TRUST_S = 24 * 3600
+PUSH_RETRY_S = (0, 1, 2, 4)
 STREAK_TTL_S = 6 * 3600
 
 
@@ -77,19 +88,52 @@ async def _supplier_ref(db: AsyncSession, supplier_id: uuid.UUID | None) -> Supp
     if supplier_id is None:
         return None
     row = await db.scalar(select(SupplierAccount).where(SupplierAccount.id == supplier_id))
-    if row is None or row.adapter != "herosms":
+    if row is None or row.adapter not in SMS_ADAPTERS:
         return None
     return SupplierRef(
         row.id, row.tenant_id, row.code, row.adapter, row.env, row.health, row.enabled
     )
 
 
-def _client(ctx: ProcurementContext, ref: SupplierRef) -> HeroSmsSupplier | None:
+def _client(ctx: ProcurementContext, ref: SupplierRef) -> SmsSupplier | None:
     try:
         sup = make_supplier(ctx, ref)
     except SupplierConfigError:
         return None
-    return sup if isinstance(sup, HeroSmsSupplier) else None
+    return sup if isinstance(sup, SmsSupplier) else None
+
+
+class _Clients:
+    """The suppliers one request talks to: opened when needed, closed together."""
+
+    def __init__(self, ctx: ProcurementContext) -> None:
+        self.ctx = ctx
+        self.made: dict[uuid.UUID, SmsSupplier | None] = {}
+
+    def get(self, ref: SupplierRef | None) -> SmsSupplier | None:
+        if ref is None:
+            return None
+        if ref.id not in self.made:
+            self.made[ref.id] = _client(self.ctx, ref)
+        return self.made[ref.id]
+
+    async def aclose(self) -> None:
+        for sup in self.made.values():
+            if sup is not None:
+                await sup.aclose()
+
+
+async def _order_suppliers(db: AsyncSession, sess: SmsSession) -> list[SupplierRef]:
+    """Main and backup supplier as configured NOW: an order paid before a switch must not hang on
+    a supplier that is gone. Limits and price caps stay those of the order's session."""
+    cfg = await db.scalar(
+        select(SmsProduct).where(
+            SmsProduct.tenant_id == sess.tenant_id, SmsProduct.product_id == sess.product_id
+        )
+    )
+    ids = [cfg.supplier_id, cfg.backup_supplier_id] if cfg else [sess.supplier_id]
+    refs = [await _supplier_ref(db, i) for i in ids]
+    return [r for r in refs if r is not None and r.enabled]
 
 
 # --------------------------------------------------------------------------- session creation
@@ -193,31 +237,44 @@ def view(sess: SmsSession | None, current: SmsAttempt | None, now: datetime | No
 
 
 # --------------------------------------------------------------------------- routes
-async def _cooled(ctx: ProcurementContext, product_id: uuid.UUID, countries: list[int]) -> set[int]:
-    if not countries:
-        return set()
-    keys = [COOL.format(product=product_id, country=c) for c in countries]
+Pair = tuple[uuid.UUID, int]  # supplier, country
+
+
+async def _flags(ctx: ProcurementContext, keys: list[str]) -> list[bool]:
+    if not keys:
+        return []
     try:
-        vals = await ctx.redis.mget(keys)
+        return [bool(v) for v in await ctx.redis.mget(keys)]
     except Exception as exc:  # Redis down: no cooling information, routes stay usable
         # logged: a silent miss hid the procurement ACL lacking MGET for weeks (issue #130)
         log.warning("sms cool flags not read (redis) error=%s", type(exc).__name__)
-        return set()
-    return {c for c, v in zip(countries, vals, strict=True) if v}
+        return [False] * len(keys)
 
 
-async def _cool(ctx: ProcurementContext, product_id: uuid.UUID, country: int, minutes: int) -> None:
+async def _cooled(ctx: ProcurementContext, product_id: uuid.UUID, pairs: list[Pair]) -> set[Pair]:
+    keys = [COOL.format(product=product_id, supplier=s, country=c) for s, c in pairs]
+    return {p for p, on in zip(pairs, await _flags(ctx, keys), strict=True) if on}
+
+
+async def _down(ctx: ProcurementContext, supplier_ids: list[uuid.UUID]) -> set[uuid.UUID]:
+    flags = await _flags(ctx, [DOWN.format(supplier=i) for i in supplier_ids])
+    return {i for i, on in zip(supplier_ids, flags, strict=True) if on}
+
+
+async def _set_flag(ctx: ProcurementContext, key: str, seconds: int) -> None:
     try:
-        await ctx.redis.set(COOL.format(product=product_id, country=country), "1", ex=minutes * 60)
+        await ctx.redis.set(key, "1", ex=seconds)
     except Exception as exc:
         log.warning("sms cool flag not stored (redis) error=%s", type(exc).__name__)
 
 
 async def _streak(
-    ctx: ProcurementContext, product_id: uuid.UUID, country: int, params: dict, *, code: bool
+    ctx: ProcurementContext, product_id: uuid.UUID, pair: Pair, params: dict, *, code: bool
 ) -> bool:
-    """Count consecutive no-code numbers per route (all orders). True = the route cooled now."""
-    key = STREAK.format(product=product_id, country=country)
+    """Count consecutive no-code numbers per supplier and country (all orders). True = the route
+    cooled now."""
+    where = {"product": product_id, "supplier": pair[0], "country": pair[1]}
+    key = STREAK.format(**where)
     try:
         if code:
             await ctx.redis.delete(key)
@@ -226,20 +283,31 @@ async def _streak(
         await ctx.redis.expire(key, STREAK_TTL_S)
         if n >= params["cool_no_code_streak"]:
             await ctx.redis.delete(key)
-            await _cool(ctx, product_id, country, params["cool_no_code_min"])
+            await _set_flag(ctx, COOL.format(**where), params["cool_no_code_min"] * 60)
             return True
     except Exception as exc:
         log.warning("sms streak not counted (redis) error=%s", type(exc).__name__)
     return False
 
 
-def _order_routes(params: dict, tried: dict[int, int], cooled: set[int]) -> list[dict]:
-    """Admin order, skipping cooled routes; routes this session already failed
-    ``tries_per_route`` times go last."""
-    live = [r for r in params["routes"] if r["country"] not in cooled]
-    fresh = [r for r in live if tried.get(r["country"], 0) < params["tries_per_route"]]
-    used = [r for r in live if r not in fresh]
-    return fresh + used
+def _plan(
+    params: dict,
+    refs: list[SupplierRef],
+    tried: dict[Pair, int],
+    cooled: set[Pair],
+    down: set[uuid.UUID],
+) -> list[tuple[SupplierRef, dict]]:
+    """Where to buy, in order: the countries as staff sorted them, in each country the main supplier
+    before the backup. Cooled routes are left out; a supplier that is down goes last, and so does a
+    route that already failed ``tries_per_route`` times in this order."""
+    live = [
+        (ref, r) for r in params["routes"] for ref in refs if (ref.id, r["country"]) not in cooled
+    ]
+    late = lambda p: (  # noqa: E731
+        p[0].id in down,
+        tried.get((p[0].id, p[1]["country"]), 0) >= params["tries_per_route"],
+    )
+    return sorted(live, key=late)  # stable: the order above holds inside each group
 
 
 # --------------------------------------------------------------------------- buyer action
@@ -297,11 +365,12 @@ async def next_number(ctx: ProcurementContext, tenant_id: uuid.UUID, order_id: u
             raise SmsRefused("sms_window_over")
         if sess.attempts_used >= params["max_attempts"]:
             raise SmsRefused("sms_attempts_exhausted")
-        ref = await _supplier_ref(db, sess.supplier_id)
-        sup = _client(ctx, ref) if ref is not None and ref.enabled else None
-        if sup is None:
-            raise SmsRefused("sms_unavailable")
+        clients = _Clients(ctx)
         try:
+            refs = [r for r in await _order_suppliers(db, sess) if clients.get(r) is not None]
+            if not refs:
+                raise SmsRefused("sms_unavailable")
+            silent: set[uuid.UUID] = set()  # suppliers that failed us in this very request
             current = await db.scalar(
                 select(SmsAttempt)
                 .where(
@@ -317,12 +386,21 @@ async def next_number(ctx: ProcurementContext, tenant_id: uuid.UUID, order_id: u
                 wait = params["min_swap_s"] - (now - current.bought_at).total_seconds()
                 if wait > 0:
                     raise SmsRefused("sms_too_early", seconds=int(wait) + 1)
+                sup = clients.get(await _supplier_ref(db, current.supplier_id))
                 # a code may have just arrived: deliver it instead of throwing the number away
+                codes: tuple[str, ...] | None = None
                 try:
-                    codes = await sup.client.codes(current.upstream_id)
+                    if sup is not None:
+                        codes = (await sup.client.look(current.upstream_id)).codes
                 except SmsError:
-                    # unknown: never throw away a number that may hold the buyer's code
-                    raise SmsRefused("sms_busy") from None
+                    pass
+                if codes is None:
+                    # unknown: never throw away a number that may hold the buyer's code. It stays
+                    # open and is read on; only another supplier may give a second one meanwhile
+                    if all(r.id == current.supplier_id for r in refs):
+                        raise SmsRefused("sms_busy")
+                    silent.add(current.supplier_id)
+            if current is not None and sup is not None and codes is not None:
                 if codes:
                     ok = await _deliver(ctx, db, sess, current, codes[0], now)
                     del codes
@@ -341,67 +419,81 @@ async def next_number(ctx: ProcurementContext, tenant_id: uuid.UUID, order_id: u
                     # any other refusal: the number is gone upstream (expired / finished)
                 await _close_attempt(ctx, db, sess, current, "no_code", now, params)
                 await db.flush()
-            tried = dict(
-                (
+            tried = {
+                (supplier, country): int(n)
+                for supplier, country, n in (
                     await db.execute(
-                        select(SmsAttempt.country, func.count())
+                        select(SmsAttempt.supplier_id, SmsAttempt.country, func.count())
                         .where(
                             SmsAttempt.tenant_id == tenant_id,
                             SmsAttempt.session_id == sess.id,
                             SmsAttempt.state.in_(("no_code", "cancelled")),
                         )
-                        .group_by(SmsAttempt.country)
+                        .group_by(SmsAttempt.supplier_id, SmsAttempt.country)
                     )
                 ).all()
-            )
-            cooled = await _cooled(ctx, sess.product_id, [r["country"] for r in params["routes"]])
-            routes = _order_routes(params, tried, cooled)
+            }
+            pairs = [(ref.id, r["country"]) for ref in refs for r in params["routes"]]
+            cooled = await _cooled(ctx, sess.product_id, pairs)
+            plan = _plan(params, refs, tried, cooled, await _down(ctx, [r.id for r in refs]))
             bought: Activation | None = None
             route: dict | None = None
+            seller: SupplierRef | None = None
             last_error = "no_route"
-            ambiguous = False
             started = time.monotonic()
-            for r in routes:
-                if time.monotonic() - started > ROUTE_BUDGET_S:
+            for ref, r in plan:
+                if ref.id in silent:
+                    continue
+                if (
+                    time.monotonic() - started > ROUTE_BUDGET_S
+                    or sess.attempts_used >= params["max_attempts"]
+                ):
                     break
+                sup = clients.get(ref)
+                assert sup is not None  # refs holds only the ones that could be opened
                 try:
                     bought = await sup.client.buy(
                         service=params["service"],
                         country=r["country"],
                         max_price=Decimal(r["max_price"]),
                     )
-                    route = r
+                    route, seller = r, ref
                     break
                 except SmsError as exc:
+                    if exc.error_code == "NO_ROUTE":  # it does not sell this country at all
+                        continue
                     last_error = exc.reason
                     await audit(
                         db,
                         tenant_id=tenant_id,
                         action="sms.buy_refused",
                         target=f"order:{order_id}",
-                        detail={"country": r["country"], "upstream": clean_detail(exc.reason)},
+                        detail={
+                            "supplier": ref.code,
+                            "country": r["country"],
+                            "upstream": clean_detail(exc.reason),
+                        },
                         severity="warning",
                     )
-                    if exc.outcome is Outcome.AMBIGUOUS:
-                        # a number may exist upstream; it is never adopted (the account is shared
-                        # with the owner's console) and unused numbers are refunded by HeroSMS.
-                        # It still counts as an attempt, so repeats stay bounded by max_attempts.
-                        ambiguous = True
-                        break
+                    changed_product = sess.product_id
                     if exc.error_code == "NO_NUMBERS":
-                        await _cool(
-                            ctx, sess.product_id, r["country"], params["cool_no_numbers_min"]
+                        key = COOL.format(
+                            product=sess.product_id, supplier=ref.id, country=r["country"]
                         )
-                        changed_product = sess.product_id
+                        await _set_flag(ctx, key, params["cool_no_numbers_min"] * 60)
                         continue
-                    if exc.error_code in ("NO_BALANCE", "BAD_KEY") or exc.outcome is Outcome.FATAL:
-                        changed_product = sess.product_id
-                        break
+                    if exc.outcome is Outcome.AMBIGUOUS:
+                        # a number may exist upstream; it is never adopted (the owner may use the
+                        # same account by hand) and unused numbers are refunded by the supplier.
+                        # It counts as an attempt, so repeats stay bounded by max_attempts.
+                        sess.attempts_used += 1
+                        sess.version += 1
+                    if exc.outcome is not Outcome.UNAVAILABLE or exc.error_code == "NO_BALANCE":
+                        # not about this route: the other supplier may still have a number
+                        silent.add(ref.id)
+                        await _set_flag(ctx, DOWN.format(supplier=ref.id), DOWN_S)
                     continue  # another refusal for this route: the next route may work
-            if bought is None or route is None:
-                if ambiguous:
-                    sess.attempts_used += 1
-                    sess.version += 1
+            if bought is None or route is None or seller is None:
                 await db.commit()  # keep the closed old number and the audit rows
                 raise SmsRefused("sms_unavailable", reason=clean_detail(last_error))
             seq = sess.attempts_used + 1
@@ -411,7 +503,7 @@ async def next_number(ctx: ProcurementContext, tenant_id: uuid.UUID, order_id: u
                 session_id=sess.id,
                 order_id=order_id,
                 seq=seq,
-                supplier_id=ref.id,
+                supplier_id=seller.id,
                 upstream_id=bought.upstream_id,
                 country=bought.country if bought.country is not None else route["country"],
                 operator=bought.operator,
@@ -419,7 +511,7 @@ async def next_number(ctx: ProcurementContext, tenant_id: uuid.UUID, order_id: u
                 cost=bought.price if bought.price is not None else Decimal(route["max_price"]),
                 currency="USD",
                 state="waiting",
-                bought_at=now,
+                bought_at=utcnow(),  # not ``now``: two suppliers may have been asked since
                 expires_at=bought.expires_at,
             )
             db.add(att)
@@ -439,6 +531,7 @@ async def next_number(ctx: ProcurementContext, tenant_id: uuid.UUID, order_id: u
                 after={"state": sess.state},
                 detail={
                     "seq": seq,
+                    "supplier": seller.code,
                     "country": att.country,
                     "operator": att.operator,
                     "cost": str(att.cost),
@@ -448,7 +541,7 @@ async def next_number(ctx: ProcurementContext, tenant_id: uuid.UUID, order_id: u
             changed_product = sess.product_id
             out = view(sess, att, now)
         finally:
-            await sup.aclose()
+            await clients.aclose()
     if changed_product is not None:
         asyncio.get_running_loop().create_task(_refresh_one_safe(ctx, tenant_id, changed_product))
     return out
@@ -473,13 +566,18 @@ async def _close_attempt(
         target=f"order:{att.order_id}",
         detail={"seq": att.seq, "country": att.country, "state": state},
     )
-    if state == "no_code" and await _streak(ctx, sess.product_id, att.country, params, code=False):
+    pair = (att.supplier_id, att.country)
+    if state == "no_code" and await _streak(ctx, sess.product_id, pair, params, code=False):
         await audit(
             db,
             tenant_id=att.tenant_id,
             action="sms.route_cooled",
             target=f"product:{sess.product_id}",
-            detail={"country": att.country, "reason": "no_code_streak"},
+            detail={
+                "supplier_id": str(att.supplier_id),
+                "country": att.country,
+                "reason": "no_code_streak",
+            },
             severity="warning",
         )
 
@@ -546,14 +644,15 @@ async def _deliver(
         f"fulfilled:{sess.order_id}:sms",
         {"order_id": str(sess.order_id), "card_stock_ids": [str(card_id)]},
     )
-    await _streak(ctx, sess.product_id, att.country, P.normalize(sess.params), code=True)
+    pair = (att.supplier_id, att.country)
+    await _streak(ctx, sess.product_id, pair, P.normalize(sess.params), code=True)
     return True
 
 
 async def _finish_upstream(
-    ctx: ProcurementContext, sup: HeroSmsSupplier, tenant_id: uuid.UUID, attempt_id: uuid.UUID
+    ctx: ProcurementContext, sup: SmsSupplier, tenant_id: uuid.UUID, attempt_id: uuid.UUID
 ) -> None:
-    """Release a number that delivered its code (best effort; HeroSMS also ends it on expiry)."""
+    """Release a number that delivered its code (best effort; it also ends on expiry)."""
     async with tenant_session(ctx.maker, tenant_id) as db:
         att = await db.scalar(
             select(SmsAttempt).where(SmsAttempt.tenant_id == tenant_id, SmsAttempt.id == attempt_id)
@@ -594,6 +693,15 @@ async def poll_once(ctx: ProcurementContext) -> int:
         by_supplier.setdefault(w.supplier_id, []).append(w)
     still = 0
     for supplier_id, items in by_supplier.items():
+        mono = time.monotonic()
+        if (
+            supplier_id in ctx.sms_push_at
+            and mono - ctx.sms_push_at[supplier_id] < PUSH_TRUST_S
+            and mono - ctx.sms_polled_at.get(supplier_id, float("-inf")) < PUSH_POLL_S
+        ):
+            still += len(items)  # its webhook tells us; the list is only the safety net
+            continue
+        ctx.sms_polled_at[supplier_id] = mono
         async with tenant_session(ctx.maker, items[0].tenant_id) as db:
             ref = await _supplier_ref(db, supplier_id)
         sup = _client(ctx, ref) if ref is not None else None
@@ -623,13 +731,14 @@ async def poll_once(ctx: ProcurementContext) -> int:
 
 async def _check_attempt(
     ctx: ProcurementContext,
-    sup: HeroSmsSupplier,
+    sup: SmsSupplier,
     w: _Waiting,
     open_now: dict[str, Activation],
     complete: bool = True,
+    pushed: bool = False,
 ) -> bool:
     """True = the number still waits. ``complete`` = the open list was read to its end (absence
-    from a truncated list proves nothing)."""
+    from a truncated list proves nothing). ``pushed`` = a webhook sent us here."""
     finish: uuid.UUID | None = None
     async with tenant_session(ctx.maker, w.tenant_id) as db:
         att = await db.scalar(
@@ -653,23 +762,30 @@ async def _check_attempt(
             select(Order.status).where(Order.tenant_id == w.tenant_id, Order.id == att.order_id)
         )
         if status != "paid":
-            # refunded / cancelled meanwhile: release the number, never deliver into it
+            # refunded / cancelled meanwhile, or delivered through another number: release this
+            # one, never deliver into it
             try:
                 await sup.client.cancel(att.upstream_id)
             except SmsError as exc:
-                if exc.outcome in (Outcome.RETRYABLE, Outcome.AMBIGUOUS):
+                if exc.error_code != "HAS_CODE" and (
+                    exc.error_code == "EARLY_CANCEL_DENIED"
+                    or exc.outcome in (Outcome.RETRYABLE, Outcome.AMBIGUOUS)
+                ):
                     return True
             att.state, att.closed_at, att.upstream_closed = "cancelled", now, True
-            await _fail(db, sess, "order_closed", now, emit=False)
+            if sess.state in ("ready", "active"):  # a delivered session stays delivered
+                await _fail(db, sess, "order_closed", now, emit=False)
             await db.commit()
             return False
         a = open_now.get(att.upstream_id)
         codes = a.codes if a is not None else ()
+        open_there: bool | None = None
         if a is None or (a.otp_total and not codes):
             # left the open list (finished / cancelled / expired upstream), or the list counted a
             # code it did not include: ask for the codes of this one number
             try:
-                codes = await sup.client.codes(att.upstream_id)
+                seen = await sup.client.look(att.upstream_id)
+                codes, open_there = seen.codes, seen.open
             except SmsError:
                 # unknown: keep waiting (a blip must not lose a paid code); give up only long
                 # after the number's wait
@@ -680,15 +796,18 @@ async def _check_attempt(
             if await _deliver(ctx, db, sess, att, codes[0], now):
                 finish = att.id
                 codes = ()
+                if not pushed:  # the message did not come first: read the list often again
+                    ctx.sms_push_at.pop(w.supplier_id, None)
                 await db.commit()
             else:
                 codes = ()
                 return True
-        elif a is None and complete:
+        elif open_there is False or (a is None and complete and open_there is None):
             await _close_attempt(ctx, db, sess, att, "no_code", now, params)
             await db.commit()
             return False
-        elif age >= params["number_wait_s"]:
+        elif age >= params["number_wait_s"] or sess.state != "active":
+            # no code in time, or another number of this order brought it
             try:
                 await sup.client.cancel(att.upstream_id)
             except SmsError as exc:
@@ -705,6 +824,45 @@ async def _check_attempt(
     if finish is not None:
         await _finish_upstream(ctx, sup, w.tenant_id, finish)
     return False
+
+
+async def push(
+    ctx: ProcurementContext, tenant_id: uuid.UUID, supplier_id: uuid.UUID, upstream_id: str
+) -> bool:
+    """A signed webhook named this number: read it now instead of at the next poll. The message is
+    only a hint, the code itself is read from the supplier. True = the number is settled."""
+    ctx.sms_push_at[supplier_id] = time.monotonic()
+    async with tenant_session(ctx.maker, tenant_id) as db:
+        att_id = await db.scalar(
+            select(SmsAttempt.id).where(
+                SmsAttempt.tenant_id == tenant_id,
+                SmsAttempt.supplier_id == supplier_id,
+                SmsAttempt.upstream_id == upstream_id,
+                SmsAttempt.state == "waiting",
+            )
+        )
+        ref = await _supplier_ref(db, supplier_id) if att_id is not None else None
+    sup = _client(ctx, ref) if ref is not None else None
+    if att_id is None or sup is None:
+        return False  # not ours (bought by hand in the same account), or settled already
+    w = _Waiting(att_id, tenant_id, supplier_id)
+    try:
+        for delay in PUSH_RETRY_S:  # the row may be busy, or the supplier a moment behind itself
+            await asyncio.sleep(delay)
+            if not await _check_attempt(ctx, sup, w, {}, complete=False, pushed=True):
+                return True
+    finally:
+        await sup.aclose()
+    return False
+
+
+async def push_safe(
+    ctx: ProcurementContext, tenant_id: uuid.UUID, supplier_id: uuid.UUID, upstream_id: str
+) -> None:
+    try:
+        await push(ctx, tenant_id, supplier_id, upstream_id)
+    except Exception as exc:  # the poll reads the number anyway
+        log.error("sms push failed supplier=%s error=%s", supplier_id, type(exc).__name__)
 
 
 async def expire_sessions(ctx: ProcurementContext) -> int:
@@ -819,11 +977,47 @@ async def _store_check(
     )
 
 
+async def _covered(
+    ctx: ProcurementContext, row: SupplierAccount | None, pid: uuid.UUID, params: dict
+) -> tuple[int, str | None]:
+    """How many orders this supplier could serve now: ``(count, None)`` or ``(0, why not)``."""
+    if row is None or row.adapter not in SMS_ADAPTERS:
+        return 0, "no_supplier"
+    if not row.enabled or row.breaker_open:
+        return 0, "supplier_off"
+    ref = SupplierRef(row.id, row.tenant_id, row.code, row.adapter, row.env, row.health)
+    sup = _client(ctx, ref)
+    if sup is None:
+        return 0, "not_configured"
+    countries = [r["country"] for r in params["routes"]]
+    try:
+        balance = await sup.client.balance()
+        listed = await sup.client.offers(params["service"], countries)
+    except SmsError as exc:
+        await _set_flag(ctx, DOWN.format(supplier=row.id), DOWN_S)
+        return 0, clean_detail(exc.reason)
+    finally:
+        await sup.aclose()
+    cooled = await _cooled(ctx, pid, [(row.id, c) for c in countries])
+    live = set()
+    for r in params["routes"]:
+        c = r["country"]
+        price, count = listed.get(c, (None, 0))
+        if (row.id, c) in cooled or count <= 0 or price is None or price > Decimal(r["max_price"]):
+            continue
+        live.add(c)
+    if not live:
+        return 0, "no_route"
+    n = int((balance / P.max_cap(params, live)).to_integral_value(rounding=ROUND_FLOOR))
+    return (n, None) if n >= 1 else (0, "low_balance")
+
+
 async def refresh_one(
     ctx: ProcurementContext, tid: uuid.UUID, pid: uuid.UUID
 ) -> tuple[bool, str | None]:
-    """Spec §5: enabled, supplier usable, a live route, daily cap left, balance covers every open
-    session plus one at the highest live cap."""
+    """Spec §5: enabled, a usable supplier with a live route, daily cap left, and the balances cover
+    every open session plus one at the highest live cap. ``on_backup`` = in stock, but only thanks
+    to the backup supplier."""
     async with tenant_session(ctx.maker, tid) as db:
         cfg = await db.scalar(
             select(SmsProduct).where(SmsProduct.tenant_id == tid, SmsProduct.product_id == pid)
@@ -831,96 +1025,41 @@ async def refresh_one(
         if cfg is None:
             return False, "not_configured"
         params = P.normalize(cfg.params)
-        sup_row = (
-            await db.scalar(select(SupplierAccount).where(SupplierAccount.id == cfg.supplier_id))
-            if cfg.supplier_id
-            else None
-        )
+        ids = [cfg.supplier_id] + ([cfg.backup_supplier_id] if cfg.backup_supplier_id else [])
+        found = {
+            r.id: r
+            for r in await db.scalars(
+                select(SupplierAccount).where(SupplierAccount.id.in_([i for i in ids if i]))
+            )
+        }
+        rows = [found.get(i) for i in ids]
         day0 = utcnow().replace(hour=0, minute=0, second=0, microsecond=0)
-        sold_today = int(
-            await db.scalar(
-                select(func.count())
-                .select_from(SmsSession)
-                .where(
-                    SmsSession.tenant_id == tid,
-                    SmsSession.product_id == pid,
-                    SmsSession.created_at >= day0,
-                )
-            )
-            or 0
-        )
+        mine = (SmsSession.tenant_id == tid, SmsSession.product_id == pid)
+        count = select(func.count()).select_from(SmsSession)
+        sold_today = int(await db.scalar(count.where(*mine, SmsSession.created_at >= day0)) or 0)
         open_n = int(
-            await db.scalar(
-                select(func.count())
-                .select_from(SmsSession)
-                .where(
-                    SmsSession.tenant_id == tid,
-                    SmsSession.product_id == pid,
-                    SmsSession.state.in_(("ready", "active")),
-                )
-            )
-            or 0
+            await db.scalar(count.where(*mine, SmsSession.state.in_(("ready", "active")))) or 0
         )
     reason: str | None = None
     stock = 0
     if not cfg.enabled:
         reason = "disabled"
-    elif sup_row is None or sup_row.adapter != "herosms":
-        reason = "no_supplier"
-    elif not sup_row.enabled or sup_row.breaker_open:
-        reason = "supplier_off"
     elif sold_today >= params["daily_cap"]:
         reason = "daily_cap"
-    if reason is None:
-        countries = [r["country"] for r in params["routes"]]
-        cooled = await _cooled(ctx, pid, countries)
-        ref = SupplierRef(
-            sup_row.id,
-            sup_row.tenant_id,
-            sup_row.code,
-            sup_row.adapter,
-            sup_row.env,
-            sup_row.health,
-        )
-        sup = _client(ctx, ref)
-        if sup is None:
-            reason = "not_configured"
+    else:
+        results = [await _covered(ctx, row, pid, params) for row in rows]
+        covers = sum(n for n, _ in results)
+        main_problem = results[0][1]
+        if covers == 0:
+            reason = main_problem
+        elif covers < open_n + 1:
+            reason = "low_balance"
         else:
-            try:
-                balance = await sup.client.balance()
-                listed = await sup.client.offers(params["service"], countries)
-            except SmsError as exc:
-                reason = clean_detail(exc.reason)
-                balance, listed = Decimal(0), {}
-            finally:
-                await sup.aclose()
-            if reason is None:
-                live = set()
-                for r in params["routes"]:
-                    c = r["country"]
-                    price, count = listed.get(c, (None, 0))
-                    if (
-                        c in cooled
-                        or count <= 0
-                        or price is None
-                        or price > Decimal(r["max_price"])
-                    ):
-                        continue
-                    live.add(c)
-                if not live:
-                    reason = "no_route"
-                else:
-                    cap = P.max_cap(params, live)
-                    covers = (
-                        int((balance / cap).to_integral_value(rounding=ROUND_FLOOR)) if cap else 0
-                    )
-                    if covers < open_n + 1:
-                        reason = "low_balance"
-                    else:
-                        stock = min(params["daily_cap"] - sold_today, covers - open_n)
-    ok = reason is None and stock > 0
+            stock = min(params["daily_cap"] - sold_today, covers - open_n)
+            reason = "on_backup" if main_problem else None
+    ok = stock > 0
     async with tenant_session(ctx.maker, tid) as db:
-        await _store_check(db, tid, pid, ok, reason, stock if ok else 0)
+        await _store_check(db, tid, pid, ok, reason, stock)
         await db.commit()
     return ok, reason
 

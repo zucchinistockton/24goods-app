@@ -273,6 +273,8 @@ def create_procurement_app(ctx: ProcurementContext) -> Starlette:
             return _err(404, "not_found", "Job not found")
         return JSONResponse(out, headers=NO_STORE)
 
+    pushes: set[asyncio.Task[None]] = set()
+
     async def sms_next(request: Request) -> JSONResponse:
         """ADR-057: the buyer's "Get number" / "Another number". The API has already checked that
         the caller owns the order; this route re-checks the order state itself."""
@@ -302,6 +304,26 @@ def create_procurement_app(ctx: ProcurementContext) -> Starlette:
                 headers=NO_STORE,
             )
         return JSONResponse(out, headers=NO_STORE)
+
+    async def sms_push(request: Request) -> JSONResponse:
+        """ADR-088: the API checked the signature of a supplier's webhook that names one number.
+        Answers at once; the number is read from the supplier in the background."""
+        if not _token_ok(request):
+            return _err(401, "unauthorized", "Bad internal token")
+        body = await request.body()
+        if len(body) > MAX_BODY:
+            return _err(422, "validation", "body too large")
+        try:
+            data = json.loads(body)
+            tenant_id = uuid.UUID(str(data["tenant_id"]))
+            supplier_id = uuid.UUID(str(data["supplier_id"]))
+            upstream_id = str(data["upstream_id"])[:64]
+        except (ValueError, KeyError, TypeError):
+            return _err(422, "validation", "tenant_id, supplier_id and upstream_id are required")
+        task = asyncio.create_task(sms.push_safe(ctx, tenant_id, supplier_id, upstream_id))
+        pushes.add(task)  # the loop itself keeps only a weak reference
+        task.add_done_callback(pushes.discard)
+        return JSONResponse({"accepted": True}, status_code=202, headers=NO_STORE)
 
     async def charge_check(request: Request) -> JSONResponse:
         """Read-only charge evidence of a job (supplier order, top-ups, card spends): ADR-048."""
@@ -518,6 +540,7 @@ def create_procurement_app(ctx: ProcurementContext) -> Starlette:
             Route("/internal/charge-check", charge_check, methods=["POST"]),
             Route("/internal/new-attempt", new_attempt, methods=["POST"]),
             Route("/internal/sms/next", sms_next, methods=["POST"]),
+            Route("/internal/sms/push", sms_push, methods=["POST"]),
             Route("/internal/regions", regions, methods=["POST"]),
             Route("/internal/half-check", half_check, methods=["POST"]),
             Route("/internal/half-diagnose", half_diagnose, methods=["POST"]),

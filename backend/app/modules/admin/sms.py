@@ -1,12 +1,13 @@
 """SMS verification codes, admin side (ADR-057).
 
-* ``GET  /admin/sms/products/{id}``: configuration (defaults when none), HeroSMS suppliers to
-  choose from, and the availability procurement last computed. Platform staff.
+* ``GET  /admin/sms/products/{id}``: configuration (defaults when none), the SMS suppliers to
+  choose from (main and backup, ADR-088), and the availability procurement last computed.
+  Platform staff.
 * ``PUT  /admin/sms/products/{id}``: save it. Platform administrators in a session; audited
   before / after. The product must use ``upstream_sms``.
 * ``GET  /admin/sms/orders/{id}``: the order's session and numbers (masked; never a code).
-* ``GET  /admin/sms/stats``: measured code rate per route (numbers, codes, median seconds, cost
-  per code) and session outcomes, the "real success rate" the owner asked for.
+* ``GET  /admin/sms/stats``: measured code rate per supplier and country (numbers, codes, median
+  seconds, cost per code) and session outcomes, the "real success rate" the owner asked for.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ from app.models import Order, Product, SmsAttempt, SmsProduct, SmsSession, Suppl
 from app.modules.admin.procurement_cards import platform_admin_session, platform_staff
 from app.modules.orders import sms as sms_svc
 from app.suppliers.herosms import params as P
+from app.suppliers.sms import SMS_ADAPTERS
 
 router = APIRouter(prefix="/admin/sms", tags=["admin"])
 
@@ -58,8 +60,12 @@ class SmsParamsIn(BaseModel):
 class SmsConfigIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     supplier_id: uuid.UUID | None = None
+    backup_supplier_id: uuid.UUID | None = None
     enabled: bool = False
     params: SmsParamsIn
+
+
+AUDITED = ("supplier_id", "backup_supplier_id", "enabled", "params")
 
 
 async def _product(db: AsyncSession, tid: uuid.UUID, pid: uuid.UUID) -> Product:
@@ -73,7 +79,7 @@ async def _suppliers(db: AsyncSession, tid: uuid.UUID) -> list[dict[str, Any]]:
     rows = (
         await db.scalars(
             select(SupplierAccount)
-            .where(SupplierAccount.tenant_id == tid, SupplierAccount.adapter == "herosms")
+            .where(SupplierAccount.tenant_id == tid, SupplierAccount.adapter.in_(SMS_ADAPTERS))
             .order_by(SupplierAccount.priority, SupplierAccount.code)
         )
     ).all()
@@ -81,6 +87,7 @@ async def _suppliers(db: AsyncSession, tid: uuid.UUID) -> list[dict[str, Any]]:
         {
             "id": str(s.id),
             "code": s.code,
+            "label": s.label,
             "env": s.env,
             "enabled": s.enabled,
             "health": s.health,
@@ -94,6 +101,9 @@ def _view(cfg: SmsProduct | None) -> dict[str, Any]:
     return {
         "configured": cfg is not None,
         "supplier_id": str(cfg.supplier_id) if cfg and cfg.supplier_id else None,
+        "backup_supplier_id": str(cfg.backup_supplier_id)
+        if cfg and cfg.backup_supplier_id
+        else None,
         "enabled": bool(cfg and cfg.enabled),
         "params": P.normalize(cfg.params if cfg else {}),
         "status": {
@@ -149,16 +159,18 @@ async def put_config(
             code="sms_bad_params",
             extra={"field": "routes"},
         )
-    if body.supplier_id is not None:
+    if body.supplier_id is None and (body.enabled or body.backup_supplier_id):
+        raise Validation("Choose an SMS supplier", code="sms_bad_supplier")
+    if body.supplier_id is not None and body.supplier_id == body.backup_supplier_id:
+        raise Validation("The backup must be another supplier", code="sms_bad_supplier")
+    for sid in filter(None, (body.supplier_id, body.backup_supplier_id)):
         sup = await db.scalar(
             select(SupplierAccount).where(
-                SupplierAccount.tenant_id == tid, SupplierAccount.id == body.supplier_id
+                SupplierAccount.tenant_id == tid, SupplierAccount.id == sid
             )
         )
-        if sup is None or sup.adapter != "herosms":
-            raise Validation("Choose a HeroSMS supplier", code="sms_bad_supplier")
-    elif body.enabled:
-        raise Validation("Choose a HeroSMS supplier", code="sms_bad_supplier")
+        if sup is None or sup.adapter not in SMS_ADAPTERS:
+            raise Validation("Choose an SMS supplier", code="sms_bad_supplier")
     cfg = await db.scalar(
         select(SmsProduct)
         .where(SmsProduct.tenant_id == tid, SmsProduct.product_id == p.id)
@@ -171,6 +183,7 @@ async def put_config(
             tenant_id=tid,
             product_id=p.id,
             supplier_id=body.supplier_id,
+            backup_supplier_id=body.backup_supplier_id,
             enabled=body.enabled,
             params=params,
             stock_hint=0,
@@ -178,6 +191,7 @@ async def put_config(
         db.add(cfg)
     else:
         cfg.supplier_id = body.supplier_id
+        cfg.backup_supplier_id = body.backup_supplier_id
         cfg.enabled = body.enabled
         cfg.params = params
         cfg.updated_at = datetime.now(timezone.utc)
@@ -190,8 +204,8 @@ async def put_config(
         actor_id=user.id,
         actor_role=user.role,
         target=f"product:{p.id}",
-        before={k: before[k] for k in ("supplier_id", "enabled", "params")} if before else None,
-        after={k: after[k] for k in ("supplier_id", "enabled", "params")},
+        before={k: before[k] for k in AUDITED} if before else None,
+        after={k: after[k] for k in AUDITED},
         ip=client_ip(request),
     )
     await db.commit()
@@ -231,20 +245,24 @@ async def stats(
     rows = (
         await db.execute(
             select(
+                SupplierAccount.code,
                 SmsAttempt.country,
                 SmsAttempt.operator,
                 SmsAttempt.state,
                 SmsAttempt.cost,
                 SmsAttempt.bought_at,
                 SmsAttempt.code_at,
-            ).where(SmsAttempt.tenant_id == tid, SmsAttempt.bought_at >= since)
+            )
+            .join(SupplierAccount, SupplierAccount.id == SmsAttempt.supplier_id)
+            .where(SmsAttempt.tenant_id == tid, SmsAttempt.bought_at >= since)
         )
     ).all()
-    routes: dict[int, dict[str, Any]] = {}
-    for country, operator, state, cost, bought, code_at in rows:
+    routes: dict[tuple[str, int], dict[str, Any]] = {}
+    for supplier, country, operator, state, cost, bought, code_at in rows:
         r = routes.setdefault(
-            country,
+            (supplier, country),
             {
+                "supplier": supplier,
                 "country": country,
                 "numbers": 0,
                 "codes": 0,
@@ -273,6 +291,7 @@ async def stats(
         closed = r["codes"] + r["no_code"]
         out_routes.append(
             {
+                "supplier": r["supplier"],
                 "country": r["country"],
                 "numbers": r["numbers"],
                 "codes": r["codes"],

@@ -1,6 +1,6 @@
 """SMS verification code orders, API side (ADR-057).
 
-The API never talks to HeroSMS: it reads the session / attempt rows procurement writes and
+The API never talks to an SMS supplier: it reads the session / attempt rows procurement writes and
 forwards the buyer's "Get number" to procurement's internal API. Codes are not here at all: the
 buyer reads the delivered code through the normal reveal path.
 """
@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 import httpx
-from sqlalchemy import func, select
+from sqlalchemy import exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import Conflict, InvalidState, NotFound, OutOfStock, Unavailable, Validation
@@ -45,11 +45,18 @@ def utcnow() -> datetime:
 
 # --------------------------------------------------------------------------- availability
 def _usable():  # type: ignore[no-untyped-def]
+    """Enabled, the last check found numbers, and the main or the backup supplier is still on."""
     return (
         SmsProduct.enabled.is_(True),
         SmsProduct.last_check_ok.is_(True),
-        SupplierAccount.enabled.is_(True),
-        SupplierAccount.breaker_open.is_(False),
+        exists().where(
+            or_(
+                SupplierAccount.id == SmsProduct.supplier_id,
+                SupplierAccount.id == SmsProduct.backup_supplier_id,
+            ),
+            SupplierAccount.enabled.is_(True),
+            SupplierAccount.breaker_open.is_(False),
+        ),
     )
 
 
@@ -66,9 +73,9 @@ async def stock(db: AsyncSession, product_ids: list[uuid.UUID]) -> dict[uuid.UUI
     if not configured:
         return {}
     rows = await db.execute(
-        select(SmsProduct.product_id, SmsProduct.stock_hint)
-        .join(SupplierAccount, SupplierAccount.id == SmsProduct.supplier_id)
-        .where(SmsProduct.product_id.in_(list(configured)), *_usable())
+        select(SmsProduct.product_id, SmsProduct.stock_hint).where(
+            SmsProduct.product_id.in_(list(configured)), *_usable()
+        )
     )
     out = {pid: 0 for pid in configured}
     for pid, hint in rows.all():
@@ -81,9 +88,7 @@ async def checkout_guard(db: AsyncSession, buyer: User, product_id: uuid.UUID, q
     if qty != MAX_SMS_QTY:
         raise Validation("Only one code per order", code="sms_qty_one")
     cfg = await db.scalar(
-        select(SmsProduct)
-        .join(SupplierAccount, SupplierAccount.id == SmsProduct.supplier_id)
-        .where(
+        select(SmsProduct).where(
             SmsProduct.tenant_id == buyer.tenant_id,
             SmsProduct.product_id == product_id,
             *_usable(),
@@ -210,8 +215,9 @@ async def staff_view(db: AsyncSession, tenant_id: uuid.UUID, order_id: uuid.UUID
     if sess is None:
         return {"session": None, "attempts": []}
     atts = (
-        await db.scalars(
-            select(SmsAttempt)
+        await db.execute(
+            select(SmsAttempt, SupplierAccount.code)
+            .join(SupplierAccount, SupplierAccount.id == SmsAttempt.supplier_id)
             .where(SmsAttempt.tenant_id == tenant_id, SmsAttempt.session_id == sess.id)
             .order_by(SmsAttempt.seq)
         )
@@ -229,6 +235,7 @@ async def staff_view(db: AsyncSession, tenant_id: uuid.UUID, order_id: uuid.UUID
         "attempts": [
             {
                 "seq": a.seq,
+                "supplier": supplier,
                 "country": a.country,
                 "operator": a.operator,
                 "phone": mask_phone(a.phone),
@@ -238,6 +245,6 @@ async def staff_view(db: AsyncSession, tenant_id: uuid.UUID, order_id: uuid.UUID
                 "code_at": a.code_at.isoformat() if a.code_at else None,
                 "closed_at": a.closed_at.isoformat() if a.closed_at else None,
             }
-            for a in atts
+            for a, supplier in atts
         ],
     }

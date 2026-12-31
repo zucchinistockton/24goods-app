@@ -16,6 +16,7 @@ import {
   type SupplierInput,
 } from '../api-suppliers'
 import { confirmBox, toastError, toastOk } from '../ui'
+import SupplierWebhookDialog from '../components/SupplierWebhookDialog.vue'
 
 const api = createSuppliersApi(client)
 const { t, locale } = useI18n()
@@ -44,6 +45,13 @@ const password = ref('')
 const needsPassword = computed(
   () => f.value.env === 'production' && (editing.value?.env !== 'production' || (f.value.enabled && !editing.value.enabled)),
 )
+
+const hookOpen = ref(false)
+const hookOf = ref<AdminSupplier | null>(null)
+function openHook(row: AdminSupplier) {
+  hookOf.value = row
+  hookOpen.value = true
+}
 
 const probing = ref<string | null>(null)
 const probeOpen = ref(false)
@@ -226,6 +234,7 @@ const permLabel = (k: string) => (['direct', 'cards', 'cdk', 'manual'].includes(
           <template #default="{ row }">
             <el-button link type="primary" :loading="probing === row.id" :disabled="!!probing && probing !== row.id" @click="probe(row as AdminSupplier)">{{ t('suppliers.test') }}</el-button>
             <el-button link type="primary" @click="openDialog(row as AdminSupplier)">{{ t('common.edit') }}</el-button>
+            <el-button v-if="row.adapter === 'smspool'" link type="primary" data-test="open-webhook" @click="openHook(row as AdminSupplier)">{{ t('suppliers.webhook.open') }}</el-button>
             <el-button v-if="row.breaker_open && row.breaker_kind !== 'balance'" link type="danger" @click="resetBreaker(row as AdminSupplier)">{{ t('suppliers.breaker.resetBtn') }}</el-button>
           </template>
         </el-table-column>
@@ -271,6 +280,8 @@ const permLabel = (k: string) => (['direct', 'cards', 'cdk', 'manual'].includes(
         <el-button type="primary" :loading="saving" @click="save">{{ t('common.save') }}</el-button>
       </template>
     </el-dialog>
+
+    <SupplierWebhookDialog v-model="hookOpen" :supplier="hookOf" />
 
     <el-dialog v-model="probeOpen" :title="t('suppliers.probe.title', { name: probeOf?.label ?? '' })" width="min(520px, 96vw)">
       <template v-if="report">

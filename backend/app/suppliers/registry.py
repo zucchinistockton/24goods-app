@@ -22,6 +22,8 @@ from app.suppliers.herosms import HeroSmsClient, HeroSmsConfig, HeroSmsSupplier
 from app.suppliers.issuers import CardIssuers
 from app.suppliers.manual import ManualSupplier
 from app.suppliers.mock import MockSupplier
+from app.suppliers.smspool import PRODUCTION_BASE_URL as SMSPOOL_BASE_URL
+from app.suppliers.smspool import SmsPoolClient, SmsPoolConfig, SmsPoolSupplier
 from app.suppliers.vmcardio import (
     PRODUCTION_BASE_URL as VMCARDIO_PRODUCTION_URL,
 )
@@ -39,7 +41,15 @@ from app.suppliers.zovocard import (
 from app.suppliers.zzshu import PRODUCTION_BASE_URL as ZZSHU_BASE_URL
 from app.suppliers.zzshu import ZzshuClient, ZzshuConfig, ZzshuSupplier
 
-ADAPTERS: tuple[str, ...] = ("zovocard", "zzshu", "vmcardio", "herosms", "mock", "manual")
+ADAPTERS: tuple[str, ...] = (
+    "zovocard",
+    "zzshu",
+    "vmcardio",
+    "herosms",
+    "smspool",
+    "mock",
+    "manual",
+)
 # the card issuers (supplier codes, comma separated, in order) whose wallets fund the dedicated
 # cards of a zzshu order; the env variable ZZSHU_FUNDING_SUPPLIER overrides it (ADR-055:
 # ``zovocard,vmcardio``)
@@ -130,6 +140,8 @@ def build_supplier(
         return _MOCKS[key]
     if adapter == "herosms":
         return _build_herosms(code, env, environ, app_env, allow_production_writes, http=http)
+    if adapter == "smspool":
+        return _build_smspool(code, env, environ, app_env, allow_production_writes, http=http)
     if adapter == "vmcardio":
         return _build_vmcardio(code, env, environ, app_env, allow_production_writes, http=http)
     if adapter == "zzshu":
@@ -171,6 +183,28 @@ def _build_herosms(
         allow_production_writes=allow_production_writes,
     )
     return HeroSmsSupplier(code, HeroSmsClient(cfg, http=http))
+
+
+def _build_smspool(
+    code: str,
+    env: str,
+    environ: Mapping[str, str],
+    app_env: str,
+    allow_production_writes: bool,
+    *,
+    http: httpx.AsyncClient | None,
+) -> Supplier:
+    """``SMSPOOL_APP_SECRET`` (the API key) / ``SMSPOOL_BASE_URL`` (ADR-088). No sandbox either."""
+    sec = load_secrets(code, env, environ, default_base=SMSPOOL_BASE_URL)
+    if not sec.base_url.startswith("https://") and app_env not in DEV_ENVS:
+        raise SupplierConfigError("supplier base URL must be https:// outside dev/test")
+    cfg = SmsPoolConfig(
+        base_url=sec.base_url,
+        api_key=sec.app_secret,
+        env=env,
+        allow_production_writes=allow_production_writes,
+    )
+    return SmsPoolSupplier(code, SmsPoolClient(cfg, http=http))
 
 
 def _build_vmcardio(

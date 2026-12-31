@@ -262,7 +262,7 @@ async def test_route_fallback_cooling_and_swap(env, sms_env):
     view = (await buyer.post(f"/api/v1/orders/{order['id']}/sms/number")).json()
     assert view["attempts_used"] == 1
     assert await env.scalar("SELECT country FROM sms_attempts") == 52  # Thailand next
-    assert await env.s.redis.get(f"rl:proc:sms:cool:{s.product.id}:182")
+    assert await env.s.redis.get(f"rl:proc:sms:cool:{s.product.id}:{s.sid}:182")
     # too early to swap
     r = await buyer.post(f"/api/v1/orders/{order['id']}/sms/number")
     assert r.status_code == 409 and r.json()["error"]["code"] == "sms_too_early"
@@ -334,10 +334,12 @@ async def test_checkout_guards_and_stock(env, sms_env):
     # every route cooling -> sold out
     s.fake.balance = Decimal("10")
     for c in (182, 52, 187):
-        await env.s.redis.set(f"rl:proc:sms:cool:{s.product.id}:{c}", "1", ex=60)
+        await env.s.redis.set(f"rl:proc:sms:cool:{s.product.id}:{s.sid}:{c}", "1", ex=60)
     assert await s.refresh() == (False, "no_route")
     # disabled -> sold out
-    await env.s.redis.delete(*[f"rl:proc:sms:cool:{s.product.id}:{c}" for c in (182, 52, 187)])
+    await env.s.redis.delete(
+        *[f"rl:proc:sms:cool:{s.product.id}:{s.sid}:{c}" for c in (182, 52, 187)]
+    )
     await s.configure(enabled=False)
     detail = (await env.client().get(f"/api/v1/products/{s.product.id}")).json()
     assert detail["stock"] == 0

@@ -39,3 +39,7 @@ class ProcurementContext:
     reuse_swept_at: float | None = None  # owner 2026-12-16: last card reuse pass (monotonic)
     # engine: one supplier instance per (adapter, code, env), closed on shutdown
     suppliers: dict[tuple[str, str, str], Any] = field(default_factory=dict)
+    # ADR-088, monotonic times per SMS supplier: its webhook last named a number / its open list was
+    # last read. While messages arrive the list is read rarely.
+    sms_push_at: dict[Any, float] = field(default_factory=dict)
+    sms_polled_at: dict[Any, float] = field(default_factory=dict)
