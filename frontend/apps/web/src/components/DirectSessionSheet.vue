@@ -163,7 +163,7 @@ const when = (ms: number) => new Intl.DateTimeFormat(locale.value, { dateStyle: 
     <form class="sheet" @submit.prevent="confirm">
       <h2>{{ purpose === 'check' ? t('halfcheck.sessionTitle') : t('direct.title') }}</h2>
       <p class="lead">{{ purpose === 'check' ? t('halfcheck.sessionLead') : t('direct.lead') }}</p>
-      <p v-if="phone" class="phone-note" role="note" data-testid="phone-note">{{ t('direct.phoneNote') }}</p>
+      <p v-if="phone" class="phone-note" role="note" data-testid="phone-note">{{ how === 'gpt' ? t('direct.phoneNoteGpt') : t('direct.phoneNote') }}</p>
       <ol class="how">
         <li>{{ how === 'gemini' ? t('direct.how1gemini') : t('direct.how1') }}</li>
         <li v-if="how === 'gemini'" data-testid="how-gemini">{{ t('direct.how2gemini') }}</li>

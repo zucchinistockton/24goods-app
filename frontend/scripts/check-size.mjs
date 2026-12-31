@@ -13,7 +13,9 @@ const app = process.argv[2] ?? 'web'
 // first download (web 74 KB + shared 40 KB of raw text, roughly 8-9 KB gzip for the unused one);
 // that was weighed and deferred because it costs a Chinese buyer one extra request before the first
 // paint. Until then this ceiling is the brake: it is not a licence to grow the entry chunk.
-const budgetKb = Number(process.argv[3] ?? (app === 'web' ? 155 : 0))
+// Owner decision 2026-12-31: 160 KB, so that a new buyer text does not stop a release. The texts of
+// the order page moved out of the first download the same day (152 KB).
+const budgetKb = Number(process.argv[3] ?? (app === 'web' ? 160 : 0))
 const dist = join(root, 'apps', app, 'dist')
 const manifestPath = join(dist, '.vite', 'manifest.json')
 if (!existsSync(manifestPath)) {
