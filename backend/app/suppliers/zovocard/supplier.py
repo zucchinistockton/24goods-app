@@ -104,6 +104,8 @@ class PlanCatalog:
     plans: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     registry: Mapping[str, RegistryEntry] = field(default_factory=dict)
     regions: tuple[tuple[str, str], ...] = ()
+    # Gemini: (country, plan) -> the region's list price (``payment_regions[].gemini_plans``)
+    region_prices: Mapping[tuple[str, str], tuple[int, str, int]] = field(default_factory=dict)
 
     def is_purchasable(self, key: str) -> bool:
         return is_purchasable(self, key)
@@ -223,6 +225,7 @@ def parse_plans(product: str, data: Any) -> PlanCatalog:
                 service_fee_usd_minor=_int_or_none(r.get("service_fee_usd_minor")),
             )
     regions: list[tuple[str, str]] = []
+    region_prices: dict[tuple[str, str], tuple[int, str, int]] = {}
     reg = data.get("payment_regions")
     if isinstance(reg, list):
         for item in reg:
@@ -230,12 +233,14 @@ def parse_plans(product: str, data: Any) -> PlanCatalog:
                 c, cur = item.get("country"), item.get("currency")
                 if isinstance(c, str) and isinstance(cur, str):
                     regions.append((c[:4], cur[:8]))
+                    region_prices.update(dr.gemini_region_prices(c[:4], item.get("gemini_plans")))
     return PlanCatalog(
         product=product,
         version=_int_or_none(data.get("version")),
         plans=plans,
         registry=registry,
         regions=tuple(regions),
+        region_prices=region_prices,
     )
 
 
@@ -1659,9 +1664,25 @@ class ZovoCardSupplier:
             return AccountCheck("blocked", "purchase_not_yet", **seen)
         if problem is not None:  # preflight_blocked / subscription_recovery_required
             return AccountCheck("blocked", "account_blocked", **seen)
-        if pf.quote_error:  # the vendor: no order while quote_error is set (temporary)
+        if pf.quote_error and not await self._listed_price(product, plan, country):
+            # the vendor: no order while quote_error is set (temporary)
             return AccountCheck("unavailable", "quote_error", **seen)
         return AccountCheck("passed", "", **seen)
+
+    async def _listed_price(
+        self, product: str, plan: str, country: str | None
+    ) -> tuple[int, str, int] | None:
+        """The region's list price of a Google plan. The vendor cannot always read a Google account
+        (2026-12-31: every field "not provided by upstream", ``quote_error``), yet takes the order:
+        a Google order carries no quote token and costs the region's list price. That price, not
+        the missing one, is then checked against the cost bound. GPT keeps the strict rule: its
+        price is the account's own."""
+        if product != "gemini" or country is None:
+            return None
+        try:
+            return (await self.plans(product)).region_prices.get((country, plan))
+        except SupplierError:
+            return None
 
     async def _upgrade_quote(self, token: str, plan: str) -> dr.UpgradeQuote | None:
         """``POST /gpt-direct/upgrade-quotes`` (read only: no order, no charge): the account's
@@ -1794,7 +1815,9 @@ class ZovoCardSupplier:
                     # preflight". Nothing was sent; the job comes back later instead of ordering
                     # without a price (which ended in ``quote_missing`` / manual work).
                     return Result(Outcome.RETRYABLE, error_code="half_price_unconfirmed", **seen)
-            if pf.quote_error:  # the vendor: do not create an order while quote_error is set
+            if pf.quote_error and not await self._listed_price(
+                spec.product, spec.plan, spec.country
+            ):  # the vendor: do not create an order while quote_error is set
                 return Result(Outcome.RETRYABLE, error_code="quote_error", **seen)
             if job.account_mask and pf.account_mask and job.account_mask != pf.account_mask:
                 # the session belongs to ANOTHER account than the first one (re-supplied)
@@ -1918,6 +1941,8 @@ class ZovoCardSupplier:
         entry = catalog.registry.get(spec.plan)
         if quote is None and dr.is_credit_plan(spec.plan):
             quote = _catalogue_quote(spec, entry)
+        if quote is None:
+            quote = await self._listed_price(spec.product, spec.plan, spec.country)
         if quote is None:
             if (
                 spec.product in dr.USD_PRODUCTS

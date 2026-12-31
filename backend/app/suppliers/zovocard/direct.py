@@ -517,6 +517,14 @@ def _gemini_quotes(raw: Any) -> dict[str, tuple[int, str, int]]:
     return out
 
 
+def gemini_region_prices(country: str, raw: Any) -> dict[tuple[str, str], tuple[int, str, int]]:
+    """``payment_regions[].gemini_plans`` (``{plan: {currency, amount_micros}}``) -> list prices."""
+    if not isinstance(raw, Mapping):
+        return {}
+    rows = [{**r, "plan": k} for k, r in raw.items() if isinstance(r, Mapping)]
+    return {(country, plan): q for plan, q in _gemini_quotes(rows).items() if q[0] > 0}
+
+
 def _promotions(raw: Any) -> tuple[str, ...]:
     out: list[str] = []
     if isinstance(raw, Mapping):  # the documented shape: {name: {...}} (§6.18.3)
@@ -829,6 +837,7 @@ __all__ = [
     "delivery_text",
     "direct_spec",
     "failed_precharge_clean",
+    "gemini_region_prices",
     "is_credit_plan",
     "order_body",
     "order_id_of",
