@@ -16,7 +16,16 @@ from app.core.errors import ApiError, Conflict, Forbidden, Validation
 from app.core.ratelimit import enforce
 from app.core.resources import Resources
 from app.core.security import STAFF_ROLES, hash_password, verify_password
-from app.models import AfterSales, Attachment, Conversation, Message, Order, User, UserTotp
+from app.models import (
+    AfterSales,
+    Attachment,
+    Conversation,
+    DeliveryEdit,
+    Message,
+    Order,
+    User,
+    UserTotp,
+)
 from app.modules.auth import codes
 from app.modules.auth.schemas import INSTANT_DOMAIN
 from app.modules.me.schemas import CredentialsIn, DeleteIn, ProfileIn
@@ -180,6 +189,13 @@ async def anonymize(db: AsyncSession, user: User) -> tuple[dict[str, Any], list[
     user.email_verified = False
     # order information can hold session tokens: drop it with the account
     await db.execute(update(Order).where(Order.buyer_id == user.id).values(buyer_input=None))
+    # the passwords they chose themselves (ADR-089)
+    await db.execute(
+        delete(DeliveryEdit).where(
+            DeliveryEdit.tenant_id == user.tenant_id,
+            DeliveryEdit.order_id.in_(select(Order.id).where(Order.buyer_id == user.id)),
+        )
+    )
     await db.execute(
         update(AfterSales)
         .where(AfterSales.buyer_id == user.id, AfterSales.status.notin_(OPEN_TICKET_STATES))

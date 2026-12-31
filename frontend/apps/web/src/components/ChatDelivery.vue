@@ -3,14 +3,14 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { DeliveryView } from '@24goods/shared/ui'
-import { revealedCodes, type Order } from '@24goods/shared'
+import { revealedCards, type Order, type RevealedCard } from '@24goods/shared'
 import { api } from '../api'
 import { confirm, showSuccessToast, toastError } from '../ui'
 
 const props = defineProps<{ orderId: string }>()
 const { t } = useI18n()
 const order = ref<Order | null>(null)
-const codes = ref<string[]>([])
+const cards = ref<RevealedCard[]>([])
 const revealing = ref(false)
 const confirming = ref(false)
 
@@ -21,14 +21,14 @@ onMounted(async () => {
     /* the order card / link still works */
   }
 })
-onBeforeUnmount(() => (codes.value = []))
+onBeforeUnmount(() => (cards.value = []))
 
 async function reveal() {
   if (!order.value || revealing.value) return
   if (!(await confirm(t('delivery.revealTitle'), t('delivery.revealWarn')))) return
   revealing.value = true
   try {
-    codes.value = revealedCodes(await api.orders.reveal(order.value.id))
+    cards.value = revealedCards(await api.orders.reveal(order.value.id))
   } catch (e) {
     toastError(e)
   } finally {
@@ -51,11 +51,11 @@ async function confirmReceipt() {
 </script>
 
 <template>
-  <div v-if="order && (order.can_reveal || order.manual_delivery?.text || codes.length)" class="cd card">
+  <div v-if="order && (order.can_reveal || order.manual_delivery?.text || cards.length)" class="cd card">
     <DeliveryView
       compact
       :info="order.delivery_info"
-      :codes="codes"
+      :cards="cards"
       :can-reveal="order.can_reveal"
       :revealing="revealing"
       :manual-text="order.manual_delivery?.text ?? null"
@@ -66,7 +66,7 @@ async function confirmReceipt() {
       :confirming="confirming"
       :reveal-label="t('delivery.revealHere')"
       @reveal="reveal"
-      @hide="codes = []"
+      @hide="cards = []"
       @confirm="confirmReceipt"
     />
   </div>

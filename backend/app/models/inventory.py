@@ -6,7 +6,7 @@ from datetime import datetime
 from sqlalchemy import ForeignKey, Integer, LargeBinary, String
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.models.base import Base, created_at, uuid_pk
+from app.models.base import Base, created_at, updated_at, uuid_pk
 
 
 class CardBatch(Base):
@@ -87,3 +87,17 @@ class Delivery(Base):
     reveal_count: Mapped[int] = mapped_column(Integer, default=0)
     first_revealed_at: Mapped[datetime | None]
     created_at: Mapped[datetime] = created_at()
+
+
+class DeliveryEdit(Base):
+    """What a buyer changed on a delivered account (ADR-089). ``app_api`` writes ``blob`` and can
+    never read it: use Core statements there, never load this entity."""
+
+    __tablename__ = "delivery_edits"
+
+    card_stock_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("card_stock.id"), primary_key=True)
+    tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"))
+    order_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("orders.id"))
+    blob: Mapped[bytes] = mapped_column(LargeBinary)
+    created_at: Mapped[datetime] = created_at()
+    updated_at: Mapped[datetime] = updated_at()

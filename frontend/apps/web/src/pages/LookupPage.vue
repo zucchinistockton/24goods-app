@@ -10,8 +10,9 @@ import {
   getLookups,
   goBack,
   isApiError,
-  revealedCodes,
+  revealedCards,
   type LookupOrder,
+  type RevealedCard,
 } from '@24goods/shared'
 import { api } from '../api'
 import PowStatus from '../components/PowStatus.vue'
@@ -31,7 +32,7 @@ const code = ref('')
 const busy = ref(false)
 const failed = ref('')
 const order = ref<LookupOrder | null>(null)
-const codes = ref<string[]>([])
+const cards = ref<RevealedCard[]>([])
 const revealing = ref(false)
 const recent = ref(getLookups())
 // the access code lives only in memory, and only while a result is on screen
@@ -47,7 +48,7 @@ async function find() {
   if (!valid.value || busy.value) return
   busy.value = true
   failed.value = ''
-  codes.value = []
+  cards.value = []
   try {
     const token = ts.require()
     const solution = await pow.run('lookup')
@@ -73,7 +74,7 @@ async function reveal() {
   if (!(await confirm(t('delivery.revealTitle'), t('delivery.revealWarn')))) return
   revealing.value = true
   try {
-    codes.value = revealedCodes(await api.lookup.reveal({ order_no: o.order_no, access_code: usedCode }))
+    cards.value = revealedCards(await api.lookup.reveal({ order_no: o.order_no, access_code: usedCode }))
   } catch (e) {
     toastError(e)
   } finally {
@@ -82,7 +83,7 @@ async function reveal() {
 }
 function reset() {
   order.value = null
-  codes.value = []
+  cards.value = []
   usedCode = ''
   code.value = ''
 }
@@ -129,17 +130,17 @@ onBeforeUnmount(reset)
           <span class="muted">{{ t('order.deliveredAt') }}</span><span>{{ formatDateTime(order.delivered_at, locale) }}</span>
         </div>
       </section>
-      <section v-if="order.can_reveal || codes.length || order.manual_delivery?.text" class="section card pad">
+      <section v-if="order.can_reveal || cards.length || order.manual_delivery?.text" class="section card pad">
         <DeliveryView
           :info="order.delivery_info"
-          :codes="codes"
+          :cards="cards"
           :can-reveal="!!order.can_reveal"
           :revealing="revealing"
           :manual-text="order.manual_delivery?.text ?? null"
           :order-no="order.order_no"
           :after-sales-until="order.after_sales_until"
           @reveal="reveal"
-          @hide="codes = []"
+          @hide="cards = []"
         />
       </section>
       <p class="muted small hint">{{ t('lookup.signInForMore') }}</p>

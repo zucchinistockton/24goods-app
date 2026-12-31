@@ -8,17 +8,20 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { DeliveryInfo } from '../types'
 import { safeLinkUrl } from '../api/endpoints'
-import { cardsToText, daysLeft, downloadText, isExpired, splitCard } from '../delivery'
+import { accountsToText, daysLeft, downloadText, isAccount, isExpired, shownFields, type AccountEdit, type RevealedCard } from '../delivery'
 import { isTwoFactorField, totpAvailable, totpCode, totpSecondsLeft, totpStep } from '../totp'
 import { formatCountdown, formatDateTime } from '../format'
 import { copyText } from '../util'
 import SafeHtml from './SafeHtml.vue'
+import DeliveryEdit from './DeliveryEdit.vue'
 
 const props = withDefaults(
   defineProps<{
     info?: DeliveryInfo | null
-    /** Revealed codes (empty until revealed). */
-    codes?: readonly string[]
+    /** Revealed codes (empty until revealed), with the buyer's own changes (ADR-089). */
+    cards?: readonly RevealedCard[]
+    /** The signed-in owner may note changes to an account; resolves to true once stored. */
+    saveEdit?: (card: RevealedCard, edit: AccountEdit) => Promise<boolean>
     canReveal?: boolean
     revealing?: boolean
     manualText?: string | null
@@ -31,7 +34,7 @@ const props = withDefaults(
     compact?: boolean
     revealLabel?: string
   }>(),
-  { info: null, codes: () => [], manualText: null, afterSalesUntil: null, autoConfirmAt: null, revealLabel: '' },
+  { info: null, cards: () => [], saveEdit: undefined, manualText: null, afterSalesUntil: null, autoConfirmAt: null, revealLabel: '' },
 )
 const emit = defineEmits<{ reveal: []; hide: []; confirm: [] }>()
 const { t, locale } = useI18n()
@@ -40,12 +43,31 @@ const now = ref(Date.now())
 const timer = setInterval(() => (now.value = Date.now()), 1000)
 onBeforeUnmount(() => clearInterval(timer))
 
-const cards = computed(() => props.codes.map((c) => splitCard(c, props.info)))
+const codes = computed(() => props.cards.map((c) => c.code))
+const shown = computed(() => props.cards.map((c) => shownFields(c, props.info)))
+const changed = (ci: number) => shown.value[ci]!.some((f) => f.original !== undefined)
+/** Cards whose form or delivered values are open; hiding the codes closes both. */
+const editing = ref(-1)
+const originals = ref<number[]>([])
+watch(
+  () => props.cards.length,
+  () => {
+    editing.value = -1
+    originals.value = []
+  },
+)
+function openEdit(ci: number) {
+  twofa.value = null // its key may be about to change
+  editing.value = ci
+}
+function toggleOriginal(ci: number) {
+  originals.value = originals.value.includes(ci) ? originals.value.filter((x) => x !== ci) : [...originals.value, ci]
+}
 const redeemUrl = computed(() => safeLinkUrl(props.info?.redeem_url))
 /** One code: the redemption page opens with it filled in. It travels in the URL FRAGMENT, which the
  *  browser never sends to any server (no access log, no Referer); our redemption page reads it and
  *  removes it from the address bar at once. The button also copies the code, for any other page. */
-const singleCode = computed(() => (props.codes.length === 1 ? props.codes[0].trim() : ''))
+const singleCode = computed(() => (codes.value.length === 1 ? codes.value[0]!.trim() : ''))
 const redeemHref = computed(() => {
   const u = redeemUrl.value
   if (!u || !singleCode.value) return u ?? undefined
@@ -62,7 +84,7 @@ function openRedeem() {
   if (singleCode.value) void copyText(singleCode.value)
 }
 const usage = computed(() => props.info?.usage_html || '')
-const hasContent = computed(() => props.codes.length > 0 || !!props.manualText)
+const hasContent = computed(() => props.cards.length > 0 || !!props.manualText)
 const showHow = computed(() => hasContent.value && (!!redeemUrl.value || !!usage.value))
 
 const days = computed(() => daysLeft(props.afterSalesUntil, now.value))
@@ -113,7 +135,11 @@ function fieldLabel(f: { label: string; extra: boolean; index: number }): string
   return f.label && !f.extra ? f.label : f.extra || f.index > 0 ? t('delivery.field', { n: f.index + 1 }) : ''
 }
 function download() {
-  downloadText(`${props.orderNo || 'codes'}.txt`, cardsToText(props.codes))
+  // with the delivered values below: support asks for them after a change
+  const before = props.cards.some((c) => c.edit) ? `\n\n${t('delivery.original')}:\n${codes.value.join('\n')}` : ''
+  const notes = props.cards.map((c) => c.edit?.note ?? '').filter(Boolean)
+  const text = accountsToText(props.cards, props.info) + before + (notes.length ? `\n\n${t('delivery.note')}:\n${notes.join('\n')}` : '')
+  downloadText(`${props.orderNo || 'codes'}.txt`, text)
 }
 </script>
 
@@ -127,13 +153,17 @@ function download() {
       </div>
       <template v-if="codes.length">
         <p v-if="!compact" class="dv-muted">{{ t('delivery.codesHint') }}</p>
-        <div v-for="(fields, ci) in cards" :key="ci" class="dv-card">
-          <div v-if="cards.length > 1" class="dv-card-n">{{ t('delivery.card', { n: ci + 1 }) }}</div>
-          <template v-for="f in fields" :key="f.index">
+        <div v-for="(fields, ci) in shown" :key="ci" class="dv-card">
+          <div v-if="shown.length > 1" class="dv-card-n">{{ t('delivery.card', { n: ci + 1 }) }}</div>
+          <DeliveryEdit v-if="saveEdit && editing === ci" :card="cards[ci]!" :info="info" :label-of="fieldLabel" :save="saveEdit" @close="editing = -1" />
+          <template v-for="f in fields" v-else :key="f.index">
             <div class="dv-field">
               <div class="dv-field-main">
-                <span v-if="fieldLabel(f)" class="dv-label">{{ fieldLabel(f) }}</span>
+                <span v-if="fieldLabel(f)" class="dv-label"
+                  >{{ fieldLabel(f) }}<b v-if="f.original !== undefined || f.added" class="dv-mine">{{ t('delivery.edited') }}</b></span
+                >
                 <code class="dv-code">{{ f.value }}</code>
+                <span v-if="f.original !== undefined && originals.includes(ci)" class="dv-old">{{ t('delivery.original') }}: <code>{{ f.original }}</code></span>
               </div>
               <button
                 v-if="canTotp && isTwoFactorField(f.label, f.value, fields.length)"
@@ -163,9 +193,19 @@ function download() {
               <p class="dv-muted dv-totp-steps">{{ t('delivery.totpSteps') }}</p>
             </div>
           </template>
+          <div v-if="editing !== ci && isAccount(cards[ci]!, info)" class="dv-own">
+            <p v-if="cards[ci]!.edit?.note" class="dv-note"><b>{{ t('delivery.note') }}</b>{{ cards[ci]!.edit!.note }}</p>
+            <p v-if="cards[ci]!.edited && !cards[ci]!.edit" class="dv-warn">{{ t(saveEdit ? 'delivery.editLost' : 'delivery.editHidden') }}</p>
+            <button v-if="changed(ci)" type="button" class="dv-link" @click="toggleOriginal(ci)">
+              {{ t(originals.includes(ci) ? 'delivery.originalHide' : 'delivery.originalShow') }}
+            </button>
+            <button v-if="saveEdit" type="button" class="dv-link" data-test="account-edit-open" @click="openEdit(ci)">
+              {{ t(cards[ci]!.edit ? 'delivery.editAgain' : 'delivery.editOpen') }}
+            </button>
+          </div>
         </div>
         <div class="dv-actions">
-          <button type="button" class="dv-btn wide" @click="copy('all', cardsToText(codes))">
+          <button type="button" class="dv-btn wide" @click="copy('all', accountsToText(cards, info))">
             {{ copied === 'all' ? t('common.copied') : t('delivery.copyAll') }}
           </button>
           <button type="button" class="dv-btn wide" @click="download">{{ t('delivery.download') }}</button>
@@ -308,6 +348,47 @@ function download() {
   font-size: 15px;
   overflow-wrap: anywhere;
   user-select: all;
+}
+.dv-mine {
+  margin-left: 6px;
+  font-weight: 600;
+  color: var(--c-accent-ink, #7a4f00);
+}
+.dv-old {
+  font-size: 12px;
+  color: var(--c-muted, #6b6b6b);
+  overflow-wrap: anywhere;
+}
+.dv-own {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  border-top: 1px solid var(--c-line, #ececec);
+}
+.dv-note,
+.dv-own .dv-warn {
+  flex-basis: 100%;
+  margin: 8px 8px 4px 0;
+}
+.dv-note {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.dv-note b {
+  display: block;
+  font-size: 11px;
+  font-weight: 400;
+  color: var(--c-muted, #6b6b6b);
+}
+.dv-link {
+  min-height: 44px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--c-link, #1a5fd0);
+  font: inherit;
+  font-size: 13px;
+  cursor: pointer;
 }
 .dv-actions {
   display: flex;

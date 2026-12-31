@@ -1159,12 +1159,17 @@ async def rotate_access_code(
     return code
 
 
-async def reveal(res: Resources, order: Order, user: User) -> list[dict[str, str]]:
-    """Reveal an order's codes for its buyer. Returns ``[{id, code}]``."""
-    return await reveal_for(res, order, user.id)
+async def reveal(res: Resources, order: Order, user: User) -> list[dict[str, Any]]:
+    """Reveal an order's codes for its signed-in buyer, with the changes they noted (ADR-089).
+    Returns ``[{id, code, edit?}]``."""
+    return await reveal_for(res, order, user.id, edits=True)
 
 
-async def reveal_for(res: Resources, order: Order, buyer_id: uuid.UUID) -> list[dict[str, str]]:
+async def reveal_for(
+    res: Resources, order: Order, buyer_id: uuid.UUID, *, edits: bool = False
+) -> list[dict[str, Any]]:
+    """``edits`` only for a signed-in owner: an access code may have been passed on with the
+    original account, so it shows no changes, only that there are some (``edited``)."""
     user = SimpleNamespace(id=buyer_id)
     if not (
         order.buyer_id == buyer_id
@@ -1188,7 +1193,7 @@ async def reveal_for(res: Resources, order: Order, buyer_id: uuid.UUID) -> list[
     if not ok:
         raise RateLimited(retry_after=reset, message="Too many codes revealed recently")
     try:
-        return await _call_reveal(res, order, user, token)
+        return await _call_reveal(res, order, user, token, edits)
     except Exception:
         # nothing was revealed: give the buyer's budget back
         await release(
@@ -1198,12 +1203,12 @@ async def reveal_for(res: Resources, order: Order, buyer_id: uuid.UUID) -> list[
 
 
 async def _call_reveal(
-    res: Resources, order: Order, user: SimpleNamespace | User, token: str
-) -> list[dict[str, str]]:
+    res: Resources, order: Order, user: SimpleNamespace | User, token: str, edits: bool
+) -> list[dict[str, Any]]:
     try:
         resp = await res.delivery.post(
             "/internal/reveal",
-            json={"order_id": str(order.id), "buyer_id": str(user.id)},
+            json={"order_id": str(order.id), "buyer_id": str(user.id), "edits": edits},
             headers={"X-Internal-Token": token},
         )
     except httpx.HTTPError as exc:
@@ -1214,7 +1219,11 @@ async def _call_reveal(
         cards = data.get("cards")
         if not isinstance(cards, list):
             raise Unavailable("Delivery service error")
-        return [{"id": str(c["id"]), "code": str(c["code"])} for c in cards]
+        return [
+            {"id": str(c["id"]), "code": str(c["code"])}
+            | {k: c[k] for k in ("edit", "edited") if k in c}
+            for c in cards
+        ]
     if resp.status_code == 429:
         raise RateLimited(retry_after=int(resp.headers.get("Retry-After", "3600")))
     if resp.status_code in (403, 404):

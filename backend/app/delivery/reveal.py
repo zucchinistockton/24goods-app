@@ -14,12 +14,12 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from app.core.audit import audit
-from app.core.cardvault import CardContext, VaultError
+from app.core.cardvault import CardContext, VaultError, edit_context
 from app.core.db import set_tenant, tenant_session
 from app.core.errors import error_body
 from app.core.ratelimit import hit, release, reserve
 from app.delivery.context import DeliveryContext
-from app.models import CardStock, Delivery, Order
+from app.models import CardStock, Delivery, DeliveryEdit, Order
 
 log = logging.getLogger("app.delivery.reveal")
 
@@ -37,14 +37,19 @@ class BadRequest(ValueError):
     pass
 
 
-async def _parse(request: Request) -> tuple[uuid.UUID, uuid.UUID]:
-    """``{order_id, buyer_id}`` (UUID strings). Small, strict, no extra fields needed."""
+async def _parse(request: Request) -> tuple[uuid.UUID, uuid.UUID, bool]:
+    """``{order_id, buyer_id, edits?}``. Small, strict. ``edits``: the owner is signed in and also
+    gets the changes they noted themselves (ADR-089)."""
     body = await request.body()
     if len(body) > MAX_BODY:
         raise BadRequest("body too large")
     try:
         data = json.loads(body)
-        return uuid.UUID(str(data["order_id"])), uuid.UUID(str(data["buyer_id"]))
+        return (
+            uuid.UUID(str(data["order_id"])),
+            uuid.UUID(str(data["buyer_id"])),
+            data.get("edits") is True,
+        )
     except (ValueError, KeyError, TypeError):
         raise BadRequest("order_id and buyer_id (UUID) are required") from None
 
@@ -96,7 +101,7 @@ def create_delivery_app(ctx: DeliveryContext) -> Starlette:
             log.warning("reveal: bad internal token")
             return _err(401, "unauthorized", "Bad internal token")
         try:
-            order_id, buyer_id = await _parse(request)
+            order_id, buyer_id, with_edits = await _parse(request)
         except BadRequest as exc:
             return _err(422, "validation", str(exc))
 
@@ -142,8 +147,14 @@ def create_delivery_app(ctx: DeliveryContext) -> Starlette:
 
             rows = (
                 await db.execute(
-                    select(CardStock.id, CardStock.product_id, CardStock.blob)
+                    select(CardStock.id, CardStock.product_id, CardStock.blob, DeliveryEdit.blob)
                     .join(Delivery, Delivery.card_stock_id == CardStock.id)
+                    .outerjoin(
+                        DeliveryEdit,
+                        (DeliveryEdit.card_stock_id == CardStock.id)
+                        & (DeliveryEdit.tenant_id == CardStock.tenant_id)
+                        & (DeliveryEdit.order_id == CardStock.order_id),
+                    )
                     .where(
                         Delivery.order_id == order.id,
                         CardStock.order_id == order.id,
@@ -180,7 +191,7 @@ def create_delivery_app(ctx: DeliveryContext) -> Starlette:
             secrets: list[str] = []
             card_ids: list[str] = []
             try:
-                for card_id, product_id, blob in rows:
+                for card_id, product_id, blob, _ in rows:
                     ctx_ = CardContext(str(tenant_id), str(product_id), str(card_id))
                     secrets.append(ctx.opener.open(bytes(blob), ctx_))
                     card_ids.append(str(card_id))
@@ -217,7 +228,18 @@ def create_delivery_app(ctx: DeliveryContext) -> Starlette:
                 detail={"cards": len(secrets)},
             )
             await db.commit()
-        cards = [{"id": i, "code": c} for i, c in zip(card_ids, secrets, strict=True)]
+        cards: list[dict] = []
+        for (card_id, _, _, edit), code in zip(rows, secrets, strict=True):
+            card: dict = {"id": str(card_id), "code": code}
+            if edit is not None:
+                card["edited"] = True
+                if with_edits:
+                    try:
+                        where = edit_context(tenant_id, order_id, card_id)
+                        card["edit"] = json.loads(ctx.opener.open(bytes(edit), where))
+                    except VaultError:  # the original is still shown, and the page says so
+                        log.critical("vault open failed for an account edit, order %s", order_id)
+            cards.append(card)
         return JSONResponse(
             {"secrets": secrets, "cards": cards}, headers={"Cache-Control": "no-store"}
         )

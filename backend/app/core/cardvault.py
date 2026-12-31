@@ -58,6 +58,12 @@ class CardContext:
         return ("v2\x1f" + "\x1f".join(parts)).encode()
 
 
+def edit_context(tenant_id: object, order_id: object, card_id: object) -> CardContext:
+    """Where a buyer's own changes to a delivered card belong (ADR-089). The prefix keeps them apart
+    from cards: neither blob opens in the other's place."""
+    return CardContext(str(tenant_id), f"edit:{order_id}", str(card_id))
+
+
 def _raw(pub: X25519PublicKey) -> bytes:
     return pub.public_bytes(Encoding.Raw, PublicFormat.Raw)
 

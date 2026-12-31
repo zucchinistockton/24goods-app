@@ -23,7 +23,7 @@ from app.models.growth import (
     ResellerPrice,
     TenantSecret,
 )
-from app.models.inventory import CardBatch, CardStock, Delivery
+from app.models.inventory import CardBatch, CardStock, Delivery, DeliveryEdit
 from app.models.ledger import LedgerEntry
 from app.models.orders import Checkout, Order, OrderEvent, Payment
 from app.models.payment_config import LegacyPayUrl, PaymentAttempt, PaymentGateway, PaymentTest
@@ -63,6 +63,7 @@ __all__ = [
     "CsReplyTemplate",
     "CustomDomain",
     "Delivery",
+    "DeliveryEdit",
     "DownloadFile",
     "DownloadVersion",
     "HalfPriceCheck",

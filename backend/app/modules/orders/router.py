@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
@@ -16,6 +17,7 @@ from app.models import User
 from app.modules.challenges import service as challenge_service
 from app.modules.orders import cancel as cancel_svc
 from app.modules.orders import direct as direct_svc
+from app.modules.orders import edits as edits_svc
 from app.modules.orders import expedite as expedite_svc
 from app.modules.orders import service
 from app.modules.orders import sms as sms_svc
@@ -197,6 +199,22 @@ async def reveal(
         {"secrets": [c["code"] for c in cards], "cards": cards},
         headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
     )
+
+
+@router.put("/{ref}/cards/{card_id}/edit")
+async def save_account_edit(
+    ref: str,
+    card_id: uuid.UUID,
+    body: edits_svc.EditIn,
+    request: Request,
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+    res: Resources = Depends(get_res),
+) -> dict:
+    """The buyer noted a new password, 2FA key or remark for a delivered account (ADR-089)."""
+    await enforce(res.redis, "order:account-edit", str(user.id), 60, 3600)
+    order = await service.get_owned(db, ref, user)
+    return await edits_svc.save(db, res, order, user, card_id, body, client_ip(request))
 
 
 @router.get("/{ref}/card-otp", response_model=None)

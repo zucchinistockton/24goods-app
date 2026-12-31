@@ -8,7 +8,7 @@ import {
   BRAND,
   canRequestAfterSales,
   copyText,
-  revealedCodes,
+  revealedCards,
   downloadText,
   goBack,
   formatCountdown,
@@ -16,11 +16,13 @@ import {
   formatPrice,
   isApiError,
   safeAssetUrl,
+  type AccountEdit,
   type AfterSales,
   type AfterSalesReason,
   type BuyerInputConfig,
   type CheckoutView,
   type Order,
+  type RevealedCard,
   isInstantMode,
   cryptoChannelLabel,
   formatMoney,
@@ -58,7 +60,7 @@ const paying = ref(false)
 const revealing = ref(false)
 const confirming = ref(false)
 /** Revealed codes live only in memory for this view; never persisted. */
-const secrets = ref<string[]>([])
+const cards = ref<RevealedCard[]>([])
 const accessCode = ref<string | null>(null)
 const asSheet = ref(false)
 const asReason = ref<AfterSalesReason | undefined>(undefined)
@@ -84,7 +86,7 @@ async function fetchOrder(silent = false) {
 watch(
   id,
   () => {
-    secrets.value = []
+    cards.value = []
     accessCode.value = readAccessCode(id.value)
     void fetchOrder()
   },
@@ -138,7 +140,7 @@ onBeforeUnmount(() => {
   clearInterval(timer)
   site.orderStoreName = null
   site.restrict(null)
-  secrets.value = []
+  cards.value = []
 })
 
 const stepIndex = computed(() => {
@@ -334,11 +336,24 @@ async function reveal() {
   revealing.value = true
   try {
     const r = await api.orders.reveal(o.id)
-    secrets.value = revealedCodes(r)
+    cards.value = revealedCards(r)
   } catch (e) {
     toastError(e)
   } finally {
     revealing.value = false
+  }
+}
+/** ADR-089: the buyer notes a new password, 2FA key or remark for a delivered account. */
+async function saveEdit(card: RevealedCard, edit: AccountEdit): Promise<boolean> {
+  try {
+    const { updated_at } = await api.orders.saveEdit(id.value, card.id, edit)
+    const now = updated_at ? { ...edit, at: updated_at } : null
+    cards.value = cards.value.map((c) => (c.id === card.id ? { ...c, edit: now, edited: !!now } : c))
+    showSuccessToast(t('common.saved'))
+    return true
+  } catch (e) {
+    toastError(e)
+    return false
   }
 }
 async function copy(s: string) {
@@ -551,10 +566,11 @@ function gotCode() {
         <SmsCodePanel :order-id="order.id" @changed="fetchOrder(true)" />
       </section>
 
-      <section v-if="order.delivery_mode !== 'upstream_sms' && (order.can_reveal || secrets.length || order.manual_delivery || ['delivered', 'completed'].includes(order.status))" class="section card pad">
+      <section v-if="order.delivery_mode !== 'upstream_sms' && (order.can_reveal || cards.length || order.manual_delivery || ['delivered', 'completed'].includes(order.status))" class="section card pad">
         <DeliveryView
           :info="order.delivery_info"
-          :codes="secrets"
+          :cards="cards"
+          :save-edit="saveEdit"
           :can-reveal="order.can_reveal && order.delivery_mode !== 'upstream_direct'"
           :revealing="revealing"
           :manual-text="order.manual_delivery?.text ?? null"
@@ -564,7 +580,7 @@ function gotCode() {
           :can-confirm="order.status === 'delivered'"
           :confirming="confirming"
           @reveal="reveal"
-          @hide="secrets = []"
+          @hide="cards = []"
           @confirm="confirmReceived"
         />
         <template v-if="order.manual_delivery?.attachment && attachmentUrl">

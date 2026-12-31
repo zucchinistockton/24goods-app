@@ -1,5 +1,6 @@
 import type { ApiClient } from './client'
 import { seg } from './client'
+import type { AccountEdit, RevealedCard } from '../delivery'
 import type {
   RecentPurchase,
   AfterSales,
@@ -308,7 +309,10 @@ export function createBuyerApi(c: ApiClient) {
       get: (id: string) => c.get<Order>(`/orders/${seg(id)}`),
       pay: (id: string, channel: string = DEFAULT_PAY_CHANNEL) =>
         c.post<{ pay_url: string }>(`/orders/${seg(id)}/pay`, { channel }),
-      reveal: (id: string) => c.post<{ secrets: string[]; cards: { id: string; code: string }[] }>(`/orders/${seg(id)}/reveal`),
+      reveal: (id: string) => c.post<{ secrets: string[]; cards: RevealedCard[] }>(`/orders/${seg(id)}/reveal`),
+      /** ADR-089: note what was changed on a delivered account; an empty edit removes the notes. */
+      saveEdit: (id: string, card: string, e: AccountEdit) =>
+        c.put<{ updated_at: string | null }>(`/orders/${seg(id)}/cards/${seg(card)}/edit`, { fields: e.fields, totp: e.totp, note: e.note }),
       /** v12 M3: live 3DS one-time codes of the order's own cards (owner only; empty when none). */
       cardOtp: (id: string) => c.get<{ items: CardOtp[] }>(`/orders/${seg(id)}/card-otp`),
       /** v12 M3: masked account, plan and state of a direct order (owner only). */
@@ -581,6 +585,17 @@ export function revealedCodes(r: { secrets?: unknown; cards?: unknown } | null |
       .map((c) => (c && typeof c === 'object' ? (c as { code?: unknown }).code : null))
       .filter((x): x is string => typeof x === 'string')
   return []
+}
+
+/** The revealed accounts with the buyer's own changes (ADR-089); tolerant like `revealedCodes`. */
+export function revealedCards(r: { secrets?: unknown; cards?: unknown } | null | undefined): RevealedCard[] {
+  const cards = Array.isArray(r?.cards) ? (r.cards as Partial<RevealedCard>[]).filter((c) => typeof c?.code === 'string') : []
+  if (!cards.length) return revealedCodes(r).map((code) => ({ id: '', code }))
+  return cards.map((c) => {
+    const e = c.edit
+    const edit = e && typeof e === 'object' ? { fields: e.fields ?? {}, totp: e.totp ?? '', note: e.note ?? '', at: e.at ?? null } : null
+    return { id: String(c.id ?? ''), code: c.code!, edit, edited: !!c.edited }
+  })
 }
 
 /** Only allow internal redirects (`/x`, not `//evil` or `https://...`). */
