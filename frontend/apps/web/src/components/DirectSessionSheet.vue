@@ -21,6 +21,7 @@ import { ACCEPT_FILES } from '../lib/credentialKinds'
 import type { FileProblem } from '../lib/credentialFile'
 import { isPreflightRefusal, preflightRefusal } from '../lib/preflightText'
 import { errorText } from '../ui'
+import { onPhone } from '../lib/device'
 import { sessionHowStep, summariseSession, type SessionSummary } from '../lib/sessionSummary'
 
 /**
@@ -46,6 +47,7 @@ const refusal = ref<string | null>(null)
 let checkNo = 0 // a check of an earlier paste must not speak for the current one
 const ready = computed(() => (summary.value ? !summary.value.problem && !refusal.value : text.value.trim().length >= 8))
 const how = computed(() => sessionHowStep(kind.value))
+const phone = onPhone()
 /** file input (R3): what went wrong, which file it came from, and whether one is being read */
 const fileProblem = ref<FileProblem | null>(null)
 const fileName = ref('')
@@ -161,6 +163,7 @@ const when = (ms: number) => new Intl.DateTimeFormat(locale.value, { dateStyle: 
     <form class="sheet" @submit.prevent="confirm">
       <h2>{{ purpose === 'check' ? t('halfcheck.sessionTitle') : t('direct.title') }}</h2>
       <p class="lead">{{ purpose === 'check' ? t('halfcheck.sessionLead') : t('direct.lead') }}</p>
+      <p v-if="phone" class="phone-note" role="note" data-testid="phone-note">{{ t('direct.phoneNote') }}</p>
       <ol class="how">
         <li>{{ how === 'gemini' ? t('direct.how1gemini') : t('direct.how1') }}</li>
         <li v-if="how === 'gemini'" data-testid="how-gemini">{{ t('direct.how2gemini') }}</li>
@@ -265,6 +268,15 @@ const when = (ms: number) => new Intl.DateTimeFormat(locale.value, { dateStyle: 
   font-size: 14px;
   line-height: 1.6;
   color: var(--c-text-2);
+}
+.phone-note {
+  margin: 0 0 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--c-warn-soft);
+  color: var(--c-warn-ink);
+  font-size: 14px;
+  line-height: 1.6;
 }
 .how {
   margin: 0 0 16px;

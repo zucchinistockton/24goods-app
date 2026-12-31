@@ -396,6 +396,7 @@ const zhCN: MessageSchema = {
       price_changed: '价格已修改为 {amount}',
       delivery_expedite: '买家请求卖家尽快发货',
       delivered: '订单已发货',
+      manual_review: '客服正在人工处理这笔订单。请不要重复付款，并留意本聊天窗口：我们可能需要向你确认信息。',
       half_price_refused: '该账号无法享受半价，订单将全额退款。',
       paid: '已收到付款',
       agent_joined: '{name} 加入了会话',

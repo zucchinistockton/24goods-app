@@ -314,6 +314,7 @@ const zhCN: WebMessages = {
     how1: '请在电脑（Mac 或 Windows）上使用 Chrome，最好新开一个无痕窗口，用邮箱和密码登录需要充值的账号（不要用通行密钥，也不要用手机）。',
     how1gemini: '请在电脑上使用 Chrome 普通窗口：无痕窗口导出的登录状态会被 Google 拒绝。用邮箱和密码登录需要开通套餐的 Google 账号（不要用通行密钥、手机或平板），在 payments.google.com 删除已保存的银行卡和账单资料，并安装商品详情中给出的导出插件。',
     how2gemini: '点击插件并按「一键导出」或「导出」。如果插件打开了 Google Play 和 Google Payments，请等两个页面加载完成，再把下载的 _cookies.json 文件添加到这里。套餐到账前请不要退出该账号。',
+    phoneNote: '你正在使用手机或平板。在这里复制的登录状态经常会被拒绝，请在电脑上用 Chrome 打开本页面下单。手边没有电脑？请在付款前先联系客服，我们会协助你完成开通。',
     how2gpt: '点击下方按钮，页面会在新标签页打开；全选页面显示的内容并复制。',
     openSessionPage: '打开我的 ChatGPT 会话页面',
     how2other: '按商品页面的说明复制你的账号会话内容。',

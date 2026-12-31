@@ -401,6 +401,7 @@ export default {
       price_changed: 'Price changed to {amount}',
       delivery_expedite: 'The buyer asks the seller to ship this order as soon as possible',
       delivered: 'Order delivered',
+      manual_review: 'Our team is taking over this order. Please do not pay again, and keep an eye on this chat: we may need to ask you something.',
       half_price_refused: 'Half price could not be granted for this account. The order will be refunded in full.',
       paid: 'Payment received',
       agent_joined: '{name} joined the conversation',

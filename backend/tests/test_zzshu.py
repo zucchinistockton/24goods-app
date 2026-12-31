@@ -9,6 +9,7 @@ rows or the database)."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -70,6 +71,11 @@ async def _both(env, dup, vendor, zz, *, zz_priority=20, zovo_priority=10, zovo=
         sup, code="zzshu", adapter="zzshu", params=ZZ, priority=zz_priority
     )
     return zsid, sid, oid
+
+
+def vendor_supplier(dup):  # noqa: F811
+    """The ZovoCard adapter that issues the dedicated cards of the zzshu source under test."""
+    return next(s for s in dup.mocks.values() if s.code == "zovocard")
 
 
 async def _order(dup, marker=None):  # noqa: F811
@@ -609,6 +615,86 @@ async def test_a_lost_create_answer_goes_to_staff_and_is_never_resent(env, dup):
     assert row[1]["card_id"] == str(card)
     await _settle(dup, 4)
     assert zz.creates == 1
+
+
+def _kill_submit(monkeypatch, nth: int) -> dict[str, int]:
+    """The worker dies at the end of the ``nth`` supplier submit: the vendor calls ran, but no
+    result is applied (as when the container is killed); the lease simply runs out."""
+    real, seen = ZzshuSupplier.submit, {"n": 0}
+
+    async def submit(self, job):
+        seen["n"] += 1
+        res = await real(self, job)
+        if seen["n"] == nth:
+            raise asyncio.CancelledError  # not an ``Exception``: no outcome is recorded
+        return res
+
+    monkeypatch.setattr(ZzshuSupplier, "submit", submit)
+    return seen
+
+
+async def _run_until_killed(dup) -> None:  # noqa: F811
+    for _ in range(4):
+        await dup.make_due()
+        try:
+            await dup.run()
+        except asyncio.CancelledError:
+            return
+    pytest.fail("the worker was never killed")
+
+
+async def test_a_restart_while_the_card_is_opened_sends_the_order_once(env, dup, monkeypatch):  # noqa: F811
+    """Seen on 2026-12-31: the service was killed right after ``POST /cards/open``. The
+    order had not been sent, yet it was parked as "create_unconfirmed" and the card was lost."""
+    vendor, zz = _vendor(), MockZzshu()
+    await _both(env, dup, vendor, zz, zz_priority=5)
+    _kill_submit(monkeypatch, 1)
+    buyer, order = await _order(dup)
+    await _run_until_killed(dup)
+    job = await _job(dup, order)
+    assert vendor.card_opens == 1 and zz.creates == 0 and job.card_id is None
+    assert not job.maybe_sent and job.step == "ready"  # nothing can have reached zzshu
+    await _wait(env, dup, order, buyer)
+    job = await _job(dup, order)
+    assert job.state == "fulfilled" and job.card_id == str(vendor.next_card)
+    assert zz.creates == 1 and len(zz.orders) == 1  # one order, on the card that was opened
+    assert vendor.card_opens == 1  # the same key: the issuer answers with the same card
+
+
+async def test_a_restart_while_the_order_is_sent_is_never_resent(env, dup, monkeypatch):  # noqa: F811
+    """The other side of the same moment: the card is recorded and the order went out, but the
+    answer died with the worker. zzshu has no idempotency key: staff look, nothing is sent again."""
+    vendor, zz = _vendor(), MockZzshu()
+    await _both(env, dup, vendor, zz, zz_priority=5)
+    _kill_submit(monkeypatch, 2)
+    _b, order = await _order(dup)
+    await _run_until_killed(dup)
+    assert zz.creates == 1 and (await _job(dup, order)).maybe_sent
+    await _settle(dup, 6)
+    job = await _job(dup, order)
+    assert job.state == "needs_manual" and job.error_code == "create_unconfirmed"
+    assert job.maybe_sent and zz.creates == 1 and vendor.card_opens == 1
+
+
+async def test_a_card_that_may_exist_unrecorded_is_reported(env, dup, monkeypatch):  # noqa: F811
+    """The issuer was asked for a card and the answer was lost: staff are told a loaded card may
+    exist, instead of finding it in the issuer's console by chance."""
+    from app.suppliers.base import Outcome, SupplierError
+
+    vendor, zz = _vendor(), MockZzshu()
+    await _both(env, dup, vendor, zz, zz_priority=5)
+
+    async def lost(self, need, pol, key, state=None):
+        await state.save("zovocard")  # what the issuer list does before it calls an issuer
+        raise SupplierError("lost", outcome=Outcome.AMBIGUOUS, error_code="card_open_unreadable")
+
+    monkeypatch.setattr(type(vendor_supplier(dup)), "open_dedicated_card", lost)
+    _b, order = await _order(dup)
+    await _settle(dup, 8)
+    job = await _job(dup, order)
+    assert job.state == "needs_manual" and zz.creates == 0 and job.maybe_sent
+    (row,) = await _audit(env, "procurement.zzshu_card_unswept")
+    assert row[1]["card_id"] == "unknown" and row[1]["issuer"] == "zovocard"
 
 
 # ------------------------------------------------------------------ secrets hygiene

@@ -438,6 +438,18 @@ async def _needs_manual(
                     "last4": job.card_last4, "reason": job.error_code},
             severity="warning",
         )  # fmt: skip
+    elif job.kind == "direct" and job.card_open_issuer and not job.card_id:
+        # the issuer was asked for a dedicated card and no answer was recorded: a funded card may
+        # exist that no order knows about
+        await audit(
+            db,
+            tenant_id=job.tenant_id,
+            action="procurement.zzshu_card_unswept",
+            target=f"procurement_job:{job.id}",
+            detail={"order_id": str(job.order_id), "card_id": "unknown",
+                    "issuer": job.card_open_issuer, "reason": job.error_code},
+            severity="warning",
+        )  # fmt: skip
     if notify_order:
         _emit(
             db,
@@ -1602,9 +1614,14 @@ async def _lease(ctx: ProcurementContext, job_id: uuid.UUID, tenant_id: uuid.UUI
             else:
                 if job.state == "queued":
                     await _transition(db, job, "submitting", "submit")
-                job.step = "sent"  # from here on a crash means "maybe sent": reconcile
-                job.maybe_sent = True
-                job.first_sent_at = now
+                if not (_dedicated(offer) and not job.card_id):
+                    job.step = "sent"  # from here on a crash means "maybe sent": reconcile
+                    job.maybe_sent = True
+                    job.first_sent_at = now
+                # else: a zzshu job without a card. This pass only gets the card, it never sends
+                # the order (the adapter returns ``card_opened`` first). The step stays "ready",
+                # so a worker killed here repeats the pass under the SAME card key instead of
+                # parking a paid order as "create_unconfirmed" (seen 2026-12-31)
         else:
             if offer is None:
                 # a job that may have reached a supplier is never moved automatically: ask it
@@ -2886,6 +2903,9 @@ async def _apply(ctx: ProcurementContext, lease: Lease, res: Result) -> None:
                 job.next_poll_at = now + _backoff(job.attempts, res.retry_after)
         elif o is Outcome.AMBIGUOUS:
             job.error_code = clean_detail(res.error_code or "ambiguous")
+            if lease.mode == "submit" and not job.maybe_sent:
+                # a zzshu card pass whose answer was lost: a card may exist, staff look (ADR-055)
+                job.maybe_sent, job.first_sent_at = True, now
             if res.error_code == "request_failed":
                 await _set_check(db, job, False)  # per-offer stop: the supplier stays open
             if job.state == "submitting":

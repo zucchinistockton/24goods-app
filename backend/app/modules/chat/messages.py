@@ -68,7 +68,10 @@ SYSTEM_TEXT: dict[str, str] = {
     "delivered": "Your order has been delivered.",
     "completed": "Order completed. Thank you!",
     "expired": "The order expired before payment.",
-    "manual_review": "This order needs a manual review by our team.",
+    "manual_review": (
+        "Our team is taking over this order. Please do not pay again, and keep an eye on this "
+        "chat: we may need to ask you something."
+    ),
     "half_price_refused": (
         "Half price could not be granted for this account. The order will be refunded in full."
     ),

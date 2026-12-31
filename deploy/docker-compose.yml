@@ -137,7 +137,7 @@ services:
       redeem:
         ipv4_address: 10.89.15.30         # == APP_REDEEM_HOST: the public proxy binds here
       procurement_egress: {}
-    mem_limit: 192m                       # ~80 MB at rest: 96m was OOM-killed in a loop (#211)
+    mem_limit: 320m                       # ~90 MB at rest; at 192m two staff scripts got it OOM-killed mid-order
     healthcheck:
       test: ["CMD", "python", "-c", "import os,sys,urllib.request; sys.exit(0 if urllib.request.urlopen('http://'+os.environ.get('APP_PROCUREMENT_HOST','127.0.0.1')+':8004/healthz', timeout=2).status == 200 else 1)"]
       interval: 30s

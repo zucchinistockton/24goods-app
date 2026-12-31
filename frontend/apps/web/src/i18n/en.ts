@@ -316,6 +316,7 @@ export default {
     how1: 'Use Chrome on a computer (Mac or Windows), ideally in a new Incognito window, and sign in to the account you are buying for with its e-mail and password (not a passkey, not on a phone).',
     how1gemini: 'Use Chrome on a computer in a normal window: an export from Incognito is rejected by Google. Sign in to the Google account that should receive the plan with its e-mail and password (no passkey, phone or tablet), remove its saved cards and billing profile at payments.google.com, and install the export helper linked in the product description.',
     how2gemini: 'Click the helper and press “一键导出” or “导出” (export). If it opens Google Play and Google Payments, let both pages finish loading. Then add the downloaded file ending in _cookies.json here, and stay signed in to that account until the plan has arrived.',
+    phoneNote: 'You are on a phone or tablet. A sign-in copied here is often refused, so please open this page in Chrome on a computer. No computer at hand? Message support before you pay and we will apply the plan together with you.',
     how2gpt: 'Tap the button below. The page opens in a new tab; select everything it shows and copy it.',
     openSessionPage: 'Open my ChatGPT session page',
     how2other: 'Copy your account session as described on the product page.',
