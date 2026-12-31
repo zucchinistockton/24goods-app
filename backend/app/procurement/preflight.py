@@ -35,7 +35,7 @@ RECHECK_AFTER_S = 1.0
 BLOCK_REASONS = frozenset(
     {
         "session_invalid", "plan_active", "purchase_not_yet", "account_blocked",
-        "upgrade_unavailable", "plan_required", "google_profile",
+        "upgrade_unavailable", "plan_required", "google_profile", "renewal_unpaid",
     }
 )  # fmt: skip
 
@@ -49,6 +49,7 @@ class Outcome:
     can_purchase_at: str | None = None
     upgrade: dict[str, Any] | None = None
     detail: str = ""  # the vendor's own code for a refused session (staff only)
+    facts: dict[str, Any] | None = None  # the plan flags behind the answer (the record only)
 
     def view(self) -> dict[str, Any]:
         return {
@@ -59,6 +60,7 @@ class Outcome:
             "can_purchase_at": self.can_purchase_at,
             "upgrade": self.upgrade,
             "detail": self.detail,
+            "facts": self.facts,
         }
 
 
@@ -144,6 +146,7 @@ async def _ask_vendor(
         getattr(res, "can_purchase_at", None),
         getattr(res, "upgrade", None) if status == "passed" else None,
         str(getattr(res, "detail", "") or "")[:48],
+        getattr(res, "facts", None),
     )
 
 
@@ -194,7 +197,7 @@ async def run(
         credential = None
     log.info(  # plan state only (no account): enough to explain a refusal later
         "preflight tenant=%s product=%s outcome=%s reason=%s detail=%s plan=%s buy_from=%s "
-        "upgrade=%s ms=%d",
+        "upgrade=%s facts=%s ms=%d",
         tenant_id,
         product_id,
         out.status,
@@ -203,6 +206,7 @@ async def run(
         out.current_plan,
         out.can_purchase_at,
         bool(out.upgrade),
+        out.facts,
         (time.monotonic() - started) * 1000,
     )
     return out

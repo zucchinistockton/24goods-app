@@ -255,6 +255,24 @@ EOF
   return 0
 }
 
+# A deploy recreates the containers and Docker deletes their logs with them, so nothing explained a
+# customer's question from before the last release (issue #243). Keep 30 days of our own services'
+# logs (they carry no session, password or full address), readable by root only.
+save_service_logs() {
+  rsh "bash -s -- '$REMOTE/service-logs'" <<'EOF'
+set -u
+umask 077
+dir=$1; at=$(date -u +%Y%m%dT%H%M%SZ); bad=0
+mkdir -p "$dir" || exit 1
+for s in api delivery procurement; do
+  docker inspect "goods24-$s-1" >/dev/null 2>&1 || continue
+  docker logs --timestamps "goods24-$s-1" 2>&1 | gzip > "$dir/$s-$at.log.gz" || bad=1
+done
+find "$dir" -maxdepth 1 -type f -name '*.log.gz' -mtime +30 -delete
+exit $bad
+EOF
+}
+
 # ------------------------------------------------------------------ deploy
 cmd_deploy() {
   local tag="${1:-${PROD_IMAGE_TAG:-main}}" api_dig api_rev web_dig web_rev old_rev
@@ -290,6 +308,7 @@ cmd_deploy() {
     rsh "cd $RDEPLOY && cp -p .env.prev .env" || c_warn "could not restore .env from .env.prev"
     die "migration failed; the running release was NOT touched and .env is back on the old build. Fix forward or see docs/production.md Rollback."
   fi
+  save_service_logs || c_warn "the service logs were not kept"
   if ! rsh "$DC up -d --wait --wait-timeout 300 --remove-orphans"; then
     # .env stays on the new digests on purpose: part of the stack may already run them, so a
     # straight re-run of this deploy is the idempotent fix. Going back needs the old digests.

@@ -17,10 +17,12 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 MAX_SESSION_BYTES = 64 * 1024
+_PLAN_NAME = re.compile(r"[A-Za-z0-9_-]{1,40}")
 _AUTH_CLAIM = "https://api.openai.com/auth"
 
 
@@ -72,13 +74,21 @@ def jwt_claims(token: str) -> dict[str, object]:
 
 def session_facts(raw: str, *, now: datetime | None = None) -> dict[str, object]:
     """Non-secret facts about a ChatGPT session, to explain a vendor refusal later (issue #210):
-    how old its access token is and whether that has expired. Never a token, name or address."""
+    how old its access token is and whether that has expired; and what OpenAI says about the plan
+    (issue #243): its name and whether a renewal is unpaid. Never a token, name or address."""
     now = now or datetime.now(timezone.utc)
     try:
-        claims = _jwt_payload(_str(json.loads(raw), "accessToken"))
+        data = json.loads(raw)
+        claims = _jwt_payload(_str(data, "accessToken"))
     except ValueError:  # GptSessionError included
         return {}
     out: dict[str, object] = {}
+    account = data.get("account")
+    plan = _str(account, "planType")
+    if _PLAN_NAME.fullmatch(plan):
+        out["session_plan"] = plan
+    if isinstance(account, dict) and isinstance(account.get("isDelinquent"), bool):
+        out["unpaid_renewal"] = account["isDelinquent"]
     issued, expires = claims.get("iat"), claims.get("exp")
     if isinstance(issued, int | float) and not isinstance(issued, bool):
         out["token_age_min"] = max(-1, min(int((now.timestamp() - issued) // 60), 10**6))

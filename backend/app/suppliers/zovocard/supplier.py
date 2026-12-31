@@ -44,6 +44,7 @@ from app.suppliers.base import (
 )
 from app.suppliers.direct_credential import DIRECT_PRODUCTS as _DIRECT_PRODUCTS
 from app.suppliers.direct_credential import CredentialError, mask_email, validate_credential
+from app.suppliers.gpt_session import session_facts
 from app.suppliers.zovocard import direct as dr
 from app.suppliers.zovocard import funding as fd
 from app.suppliers.zovocard.cardpool import parse_usage
@@ -82,8 +83,8 @@ class RegistryEntry:
 class AccountCheck:
     """Outcome of :meth:`ZovoCardSupplier.account_check` (no secret in it). ``reason`` for a
     ``blocked`` account: ``session_invalid`` | ``plan_active`` | ``purchase_not_yet`` |
-    ``plan_required`` (credits) | ``account_blocked``; for ``unavailable`` a cleaned vendor /
-    transport code (staff only)."""
+    ``renewal_unpaid`` | ``plan_required`` (credits) | ``account_blocked``; for ``unavailable`` a
+    cleaned vendor / transport code (staff only)."""
 
     status: str  # passed | blocked | unavailable
     reason: str = ""
@@ -95,6 +96,8 @@ class AccountCheck:
     upgrade: dict[str, Any] | None = None
     # the vendor's code behind ``session_invalid`` (invalid or expired; staff only, issue #210)
     detail: str = ""
+    # what the vendor said about the account's plan, for the record only (issue #243)
+    facts: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True)
@@ -1625,6 +1628,11 @@ class ZovoCardSupplier:
             "account_mask": pf.account_mask,
             "current_plan": pf.current_plan,
             "can_purchase_at": pf.can_purchase_at.isoformat() if pf.can_purchase_at else None,
+            "facts": {
+                "vendor_active": pf.has_active,
+                "vendor_unpaid": pf.recovery_required,
+                "vendor_block": pf.blocking_reason or None,
+            },
         }
         if pf.quote_error or product == "gemini":  # why a region has no price for this account
             log.info(
@@ -1647,21 +1655,28 @@ class ZovoCardSupplier:
                 return AccountCheck("unavailable", "quote_error", **seen)
             return AccountCheck("passed", "", **seen)
         base = plan[: -len("_half")] if dr.is_half_plan(plan) else plan
+        # only names a refusal more exactly: an account the vendor accepts is never refused for it
+        unpaid = dr.renewal_unpaid(
+            pf, product == "gpt" and session_facts(credential).get("unpaid_renewal") is True
+        )
         if pf.current_plan is not None and pf.current_plan in (plan, base):
-            return AccountCheck("blocked", "plan_active", **seen)
+            return AccountCheck("blocked", "renewal_unpaid" if unpaid else "plan_active", **seen)
         if dr.upgradable(pf, plan) and pf.token and not pf.blocking_reason:
             # a higher plan over a running Go / Plus / 5x: the vendor's upgrade quote (the real
             # difference from the account's own bill) decides, not "can buy again from"
             q = await self._upgrade_quote(pf.token, plan)
             if q is None:
-                return AccountCheck("blocked", "upgrade_unavailable", **seen)
+                why = "renewal_unpaid" if unpaid else "upgrade_unavailable"
+                return AccountCheck("blocked", why, **seen)
             return AccountCheck("passed", "", upgrade=q.view(), **seen)
         problem = _account_problem(pf)
+        if problem is not None and unpaid:
+            return AccountCheck("blocked", "renewal_unpaid", **seen)
         if problem == "subscription_active":
             return AccountCheck("blocked", "plan_active", **seen)
         if problem == "purchase_not_yet":
             return AccountCheck("blocked", "purchase_not_yet", **seen)
-        if problem is not None:  # preflight_blocked / subscription_recovery_required
+        if problem is not None:  # preflight_blocked
             return AccountCheck("blocked", "account_blocked", **seen)
         if product == "gemini" and dr.google_profile_elsewhere(pf, country):
             # Google would refuse the purchase after the buyer has paid us: say it now

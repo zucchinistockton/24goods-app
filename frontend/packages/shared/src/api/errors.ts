@@ -137,6 +137,7 @@ export const API_ERROR_CODES = [
   'retry_unavailable',
   'retry_not_possible',
   'preflight_purchase_not_yet',
+  'preflight_renewal_unpaid',
   'preflight_upgrade_unavailable',
   'preflight_account_blocked',
   'preflight_unavailable',

@@ -8,6 +8,7 @@ import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import '../i18n/order'
 import { stepGlyph, stepStateKey } from '../lib/progressUi'
+import SiteText from './SiteText.vue'
 import { normaliseProgress, progressTone, stepTime, type DirectProgress } from '@24goods/shared'
 
 const props = defineProps<{ progress: DirectProgress }>()
@@ -89,7 +90,7 @@ function when(at: string | number | null): string {
     <p v-if="p.outcome === 'completed' && p.completed_at" class="done-at">
       {{ t('direct.progress.completedAt', { time: when(p.completed_at) }) }}
     </p>
-    <p class="notice" :class="message ? p.outcome : null" :hidden="!message" role="status" aria-live="polite">{{ message }}</p>
+    <p class="notice" :class="message ? p.outcome : null" :hidden="!message" role="status" aria-live="polite"><SiteText v-if="message" :text="message" /></p>
     <ol class="steps">
       <li v-for="s in p.steps" :key="s.key" class="step" :class="s.state" :aria-current="s.state === 'current' ? 'step' : undefined">
         <span class="dot" aria-hidden="true">{{ stepGlyph(s.state) }}</span>

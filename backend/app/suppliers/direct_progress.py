@@ -207,6 +207,8 @@ def _last_failure(doc: Mapping[str, Any]) -> tuple[Any, Any]:
 
 def _attention_reason(error_code: str | None) -> str:
     c = (error_code or "").lower()
+    if c == "subscription_recovery_required":  # issue #243: the buyer cancels the renewal first
+        return "renewal_unpaid"
     return (
         "account"
         if any(k in c for k in ("session", "credential", "account", "email", NEW_ATTEMPT))
@@ -552,7 +554,7 @@ def never_sent(job: Any) -> bool:
         job.state == "needs_manual"
         and not job.maybe_sent
         and not job.upstream_ref
-        and _attention_reason(job.error_code) == "account"
+        and _attention_reason(job.error_code) in ("account", "renewal_unpaid")
     )
 
 

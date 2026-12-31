@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import type { ProductVariant } from '@24goods/shared'
 import { defaultOptionVariant, regionsOf } from '../src/lib/variantOptions'
 import { defaultVariantId } from '../src/lib/variants'
+import sheet from '../src/components/DirectSessionSheet.vue?raw'
 import { maskEmail, sessionHowStep, summariseSession } from '../src/lib/sessionSummary'
 
 const v = (id: string, plan: string, region: string, price: string, stock: number | null = 5): ProductVariant => ({
@@ -60,6 +61,10 @@ describe('session paste summary', () => {
     expect(s.plan).toBe('free')
     expect(s.validUntil).toBe(Date.parse('2027-02-01T00:00:00.000Z')) // the session's own expiry
     expect(s.bytes).toBeGreaterThan(100)
+  })
+  it('the end of the sign-in is never shown: buyers read it as the end of their plan (issue #243)', () => {
+    expect(sheet).toContain('summary.plan')
+    expect(sheet).not.toContain('validUntil')
   })
   it('never exposes the full e-mail', () => {
     expect(maskEmail('someone@example.com')).toBe('s***@example.com')

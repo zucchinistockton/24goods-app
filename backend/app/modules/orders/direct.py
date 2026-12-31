@@ -128,11 +128,30 @@ PREFLIGHT_LIMIT = (12, 600)  # account pre-checks per buyer per 10 minutes (each
 PREFLIGHT_BLOCKS = frozenset(
     {
         "session_invalid", "plan_active", "purchase_not_yet", "account_blocked",
-        "upgrade_unavailable", "plan_required", "google_profile",
+        "upgrade_unavailable", "plan_required", "google_profile", "renewal_unpaid",
     }
 )  # fmt: skip
 _ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T[0-9:.+Z-]{4,32}$")
 _MONEY_RE = re.compile(r"^\d{1,7}(\.\d{1,4})?$")
+
+
+def _plan_facts(out: dict[str, Any] | None) -> dict[str, Any]:
+    """What the checked account held, for the record (issue #243): without it a refusal about a
+    plan or a date cannot be explained later. No account name, no vendor text."""
+    out = out or {}
+    plan, date, raw = (
+        out.get("current_plan"),
+        str(out.get("can_purchase_at") or ""),
+        out.get("facts"),
+    )
+    facts: dict[str, Any] = {
+        "current_plan": plan[:40] if isinstance(plan, str) else None,
+        "can_purchase_at": date if _ISO_RE.fullmatch(date) else None,
+    }
+    for key in ("vendor_active", "vendor_unpaid", "vendor_block"):
+        value = raw.get(key) if isinstance(raw, dict) else None
+        facts[key] = value[:48] if isinstance(value, str) else value is True
+    return facts
 
 
 def _upgrade_of(out: dict[str, Any] | None) -> dict[str, str] | None:
@@ -178,7 +197,7 @@ async def preflight(
     ``plan_required`` / ``account_blocked``) or ``preflight_unavailable`` (503: procurement or the
     vendor could not answer; fail closed, the buyer tries again) or ``preflight_google_unread``
     (503, Google only: the exported sign-in does not let the vendor read the account). A refusal
-    is audited (reason only).
+    is audited, and so is a pass (the plan flags behind it, never the session): the caller commits.
 
     ``key`` (:func:`precheck.key`): the check that already ran, or is running, for this very buyer,
     product and session answers this call too (issue #191). ``None`` always asks the vendor."""
@@ -218,6 +237,23 @@ async def preflight(
     status = str((out or {}).get("status") or "unavailable")
     reason = str((out or {}).get("reason") or "")
     if status == "passed":
+        if how == "asked":  # once per check: the order that follows reuses the answer
+            await audit(
+                db,
+                tenant_id=tenant_id,
+                action="order.direct_preflight_passed",
+                actor_id=user_id,
+                actor_role=user_role,
+                target=f"order:{order_id}" if order_id else f"product:{product_id}",
+                detail={
+                    "variant_id": str(variant_id) if variant_id else None,
+                    "waited_ms": waited_ms,
+                    "upgrade": _upgrade_of(out) is not None,
+                    **_plan_facts(out),
+                    **(session_facts(seal.text) if seal.product == "gpt" else {}),
+                },  # never the session
+                ip=ip,
+            )
         return replace(seal, preflight="passed", upgrade=_upgrade_of(out))
     if status == "blocked":
         reason = reason if reason in PREFLIGHT_BLOCKS else "account_blocked"
@@ -241,6 +277,7 @@ async def preflight(
             "check": how,
             "waited_ms": waited_ms,
             "same_session": same,
+            **_plan_facts(out),
             **(session_facts(seal.text) if seal.product == "gpt" else {}),
         },  # never the session
         ip=ip,

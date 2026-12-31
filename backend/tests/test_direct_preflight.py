@@ -8,8 +8,10 @@ stops checkout BEFORE any order exists, so the buyer can never pay for an order 
 
 from __future__ import annotations
 
-# ruff: noqa: F811  (the ``dup`` fixture is imported from the direct tests)
 import base64
+
+# ruff: noqa: F811  (the ``dup`` fixture is imported from the direct tests)
+import json
 import logging
 import uuid
 
@@ -71,7 +73,14 @@ async def test_a_usable_account_passes_and_the_order_is_created(env, dup):
         ({"preflight_over": {"blocking_reason": "risk_control"}}, "preflight_account_blocked"),
         (
             {"preflight_over": {"subscription_recovery_required": True}},
-            "preflight_account_blocked",
+            "preflight_renewal_unpaid",
+        ),
+        (  # issue #243: the old plan still shows, yet waiting for its end would never help
+            {
+                "direct_current_plan": "plus",
+                "preflight_over": {"subscription_recovery_required": True},
+            },
+            "preflight_renewal_unpaid",
         ),
         (
             # owner 2026-11-22: the date blocks only an account that HOLDS a plan
@@ -104,6 +113,50 @@ async def test_an_account_that_cannot_take_the_plan_never_reaches_payment(env, d
     assert code.removeprefix("preflight_") in row and marker not in row
     if code == "preflight_plan_active" and "direct_current_plan" in setup:
         assert r.json()["error"]["current_plan"] == "plus"  # the buyer's own plan, shown back
+
+
+def _unpaid(session: str) -> str:
+    """The session of an account whose renewal is not paid, as OpenAI marks it."""
+    doc = json.loads(session)
+    doc["account"] = {**doc["account"], "planType": "plus", "isDelinquent": True}
+    return json.dumps(doc)
+
+
+async def test_an_unpaid_renewal_is_named_from_the_session_itself(env, dup):
+    """Issue #243: the vendor only says "Plus is active"; the session tells that the renewal is
+    unpaid. The record keeps what is needed to explain the refusal later."""
+    vendor = _vendor()
+    vendor.direct_current_plan = "plus"
+    vendor.preflight_over = {"can_purchase_at": "2026-12-24T10:00:00Z"}
+    await _zovo(dup, vendor, GPT)
+    buyer, _ = await env.login("buyer")
+    marker = new_marker()
+    r = await _attempt(buyer, dup, _unpaid(gpt_session(marker)))
+    assert r.status_code == 422, r.text
+    assert r.json()["error"]["code"] == "preflight_renewal_unpaid"
+    (row,) = await _refusals(env)
+    seen = json.loads(row)
+    assert seen["current_plan"] == "plus" and seen["unpaid_renewal"] is True
+    assert seen["can_purchase_at"].startswith("2026-12-24T10:00:00")
+    assert seen["vendor_unpaid"] is False and marker not in row
+
+
+async def test_an_account_the_vendor_accepts_is_not_refused_for_the_session_flag(env, dup):
+    """A paid or cancelled renewal can still carry the old flag in the session: the vendor's
+    answer about the account decides, and the pass is on record with the flag."""
+    vendor = _vendor()
+    await _zovo(dup, vendor, GPT)
+    buyer, _ = await env.login("buyer")
+    marker = new_marker()
+    r = await _attempt(buyer, dup, _unpaid(gpt_session(marker)))
+    assert r.status_code == 200, r.text
+    rows = await _rows(
+        env, "SELECT detail::text FROM audit_log WHERE action = 'order.direct_preflight_passed'"
+    )
+    (row,) = [r[0] for r in rows]
+    seen = json.loads(row)
+    assert seen["current_plan"] == "free" and seen["unpaid_renewal"] is True
+    assert marker not in row and "@" not in row
 
 
 async def test_vendor_or_procurement_down_fails_closed(env, dup):
@@ -195,12 +248,14 @@ async def test_procurement_opens_only_a_blob_sealed_for_a_pre_check(env, dup):
         "can_purchase_at": None,
         "upgrade": None,
         "detail": "",
+        "facts": None,
     }
     good = sealer.seal(session, tenant_id=str(tid), order_id=f"preflight:{nonce}")
     out = await call(good)
     assert out["status"] == "passed" and out["current_plan"] == "free"
     assert set(out) == {
-        "status", "reason", "account", "current_plan", "can_purchase_at", "upgrade", "detail"
+        "status", "reason", "account", "current_plan", "can_purchase_at", "upgrade", "detail",
+        "facts",
     }  # fmt: skip
     assert vendor.preflights == 1
     # without the internal token: refused before anything is opened

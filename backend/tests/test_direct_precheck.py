@@ -252,6 +252,7 @@ async def test_staff_hear_once_about_a_buyer_who_is_stuck(env, dup, tg):
 def test_session_facts_hold_no_secret():
     marker = new_marker()
     facts = session_facts(gpt_session(marker))
-    assert set(facts) <= {"token_age_min", "token_expired"} and "token_expired" in facts
+    assert set(facts) <= {"token_age_min", "token_expired", "session_plan", "unpaid_renewal"}
+    assert "token_expired" in facts and facts["session_plan"]
     assert marker not in json.dumps(facts)
     assert session_facts("not json") == {} and session_facts("{}") == {}

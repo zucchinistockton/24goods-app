@@ -48,6 +48,7 @@ export default {
         review: 'Our team is looking at this order. You do not need to do anything.',
         account: 'We need a fresh session for your account to continue. Supply it below or contact support.',
         session: 'The sign-in of your account stopped working, so the plan could not be applied. Nothing was charged for the plan and you do not pay again. Sign in to the account again on a computer with its e-mail and password (no passkey, phone or tablet) and send us a fresh sign-in, with the button below or in the support chat.',
+        renewal_unpaid: 'The previous plan of this account is over, but auto-renewal is still on and the renewal is unpaid. Nothing was charged and you do not pay again. Open chatgpt.com, go to Settings → Billing and cancel the plan. When the account shows Free, sign in again and send the new session below.',
         payments_profile: 'Google refused the purchase because this account still has a payments profile from another country. Nothing was charged for the plan and you do not pay again. Follow the steps below, then start the order again.',
         payment_method: 'The payment card could not be connected to your account. Nothing was charged for the plan and you do not pay again. Send us a fresh sign-in below: the order then starts again with a different card.',
         not_charged: 'The supplier could not finish this order. Nothing was charged for the plan and your payment is safe. Our team is looking at it; you do not need to do anything.',

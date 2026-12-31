@@ -6,7 +6,7 @@
  * stored in the browser.
  *
  * A paste is taken out of the text box at once and replaced by a short confirmation (account,
- * plan, validity). The long token text is never rendered: some browser extensions freeze the page
+ * plan). The long token text is never rendered: some browser extensions freeze the page
  * while scanning kilobytes of text in a text box, and the token stays off the screen.
  *
  * The session may also arrive as a FILE (owner ask R3): a .txt, .json or Word .docx chosen with the
@@ -21,6 +21,7 @@ import { ACCEPT_FILES } from '../lib/credentialKinds'
 import type { FileProblem } from '../lib/credentialFile'
 import { isPreflightRefusal, preflightRefusal } from '../lib/preflightText'
 import { errorText } from '../ui'
+import { gptPlanName } from '../lib/directPlan'
 import { onPhone } from '../lib/device'
 import { sessionHowStep, summariseSession, type SessionSummary } from '../lib/sessionSummary'
 import { GOOGLE_HELPER_URL } from '../lib/siteLinks'
@@ -157,7 +158,6 @@ function confirm() {
   emit('confirm', v, share.value)
 }
 const size = (bytes: number) => (bytes < 1024 ? `${bytes} B` : `${(bytes / 1024).toFixed(1)} KB`)
-const when = (ms: number) => new Intl.DateTimeFormat(locale.value, { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(ms))
 </script>
 
 <template>
@@ -201,11 +201,7 @@ const when = (ms: number) => new Intl.DateTimeFormat(locale.value, { dateStyle: 
             </div>
             <div v-if="summary.plan">
               <dt>{{ t('direct.currentPlan') }}</dt>
-              <dd>{{ summary.plan }}</dd>
-            </div>
-            <div v-if="summary.validUntil">
-              <dt>{{ t('direct.validUntil') }}</dt>
-              <dd>{{ when(summary.validUntil) }}</dd>
+              <dd>{{ gptPlanName(summary.plan) }}</dd>
             </div>
           </dl>
           <p v-if="checking !== 'idle'" class="precheck" :class="checking" data-testid="precheck-state">

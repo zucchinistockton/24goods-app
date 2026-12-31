@@ -777,6 +777,8 @@ use_procurement_actions` for such an order).
   upgrade quote. Order views carry `upgrade: {from_plan, credit, list_price} | null`.
 - Refusal `422 preflight_purchase_not_yet` / `preflight_plan_active` details: `current_plan`, `can_purchase_at` (ISO),
   `account` (masked); new code `preflight_upgrade_unavailable`.
+- `422 preflight_renewal_unpaid` (ADR-087): the paid period is over and the renewal is unpaid; the buyer cancels auto-renewal and sends a fresh session.
+  The progress reason of a paid order is `renewal_unpaid`.
 - Conversations: `awaiting_reply` (bool), `peer_read_id` (int). Realtime event `read {conversation_id, role, upto}`.
   `POST /api/v1/admin/conversations/{id}/read {message_id}` is now used by the console.
 

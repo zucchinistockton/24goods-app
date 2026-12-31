@@ -20,7 +20,8 @@ export interface SessionSummary {
   account: string | null
   /** the account's current plan as the session reports it (`free`, `plus`...) */
   plan: string | null
-  /** when the session stops working: its `expires` (else the access token's expiry), ms epoch */
+  /** when the SIGN-IN stops working (its `expires`, else the access token's expiry), ms epoch. Not
+   *  the end of the plan, which the session does not tell: never show it next to the plan (#243) */
   validUntil: number | null
   /** set when the paste cannot be used; the order cannot continue with it */
   problem: SessionProblem | null

@@ -372,6 +372,15 @@ class UpgradeQuote:
         }
 
 
+def renewal_unpaid(pf: Preflight, session_unpaid: bool = False) -> bool:
+    """The paid period is over, auto-renewal is still on and the renewal is not paid (issue #243).
+    ChatGPT keeps showing the old plan, so "wait until it ends" never helps: the buyer has to
+    cancel the renewal first. The vendor's own flag, or OpenAI's ``isDelinquent`` in the session of
+    an account that still shows a plan."""
+    holds_plan = pf.has_active or (pf.current_plan or "free") != "free"
+    return pf.recovery_required or (session_unpaid and holds_plan)
+
+
 def upgradable(pf: Preflight, plan: str) -> bool:
     """The account holds a paid plan below ``plan`` and ``plan`` is an upgrade target."""
     cur = pf.current_plan or "free"

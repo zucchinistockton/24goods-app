@@ -5,7 +5,7 @@ import { orderMessages } from '../src/i18n/order'
 
 /** Issue #237: every reason the server may send has a text of its own in both languages; without one
  * the page falls back to "our team is looking at this order" and the buyer waits for nothing. */
-const REASONS = ['payments_profile', 'payment_method', 'session', 'account', 'not_charged', 'account_flagged', 'review']
+const REASONS = ['renewal_unpaid', 'payments_profile', 'payment_method', 'session', 'account', 'not_charged', 'account_flagged', 'review']
 type Tree = { [k: string]: string | Tree }
 const direct = (m: unknown) => (m as { direct: Tree }).direct
 

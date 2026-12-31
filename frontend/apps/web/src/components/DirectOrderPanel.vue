@@ -78,7 +78,7 @@ async function resupply(session: string, share = false) {
   }
 }
 /** the server says the order is waiting for a fresh session (coarse reason key `account`) */
-const needsSession = computed(() => info.value?.progress?.reason === 'account')
+const needsSession = computed(() => ['account', 'renewal_unpaid'].includes(info.value?.progress?.reason ?? ''))
 /** issue #237: the buyer solves the problem and starts the order again, without staff */
 const canRetry = computed(() => info.value?.can_retry === true && !needsSession.value)
 const profileSteps = computed(() => canRetry.value && info.value?.progress?.reason === 'payments_profile')

@@ -837,6 +837,7 @@ async def precheck_direct(
         ip=ip,
         key=precheck.key(settings, who[0], who[1], *ids, seal.text),
     )
+    await db.commit()  # the record of the check
 
 
 def _parse_ref(ref: str) -> tuple[uuid.UUID | None, str | None]:
