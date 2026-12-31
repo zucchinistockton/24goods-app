@@ -49,8 +49,9 @@ from app.models import (
     User,
 )
 from app.modules.admin.suppliers import _dec, _iso
-from app.modules.orders.admin import _checkout_left_review, hold_reason, lock_for_release
-from app.modules.orders.events import add_event, snapshot
+from app.modules.orders import direct as direct_svc
+from app.modules.orders.admin import hold_reason, lock_for_release
+from app.modules.orders.resume import resume_order
 from app.procurement import engine
 from app.suppliers import direct_progress as dp
 from app.suppliers.base import CARD_FIELD_SEP, canonical_card_secret, clean_detail
@@ -124,6 +125,9 @@ def allowed_actions(job: ProcurementJob) -> list[str]:
         out.append("requery")
     if st == "needs_manual":
         out.append("retry")
+        if job.kind == "direct" and job.upstream_ref:
+            if dp.failed_uncharged(job.error_code, job.upstream_status):
+                out.append("new_attempt")
     if st in ("needs_manual", "queued") and not maybe_charged(job):
         out.append("switch")
     if st in OPEN:
@@ -392,40 +396,6 @@ def _need(job: ProcurementJob, states: tuple[str, ...], action: str) -> None:
         )
 
 
-async def _resume_order(db: AsyncSession, job: ProcurementJob, actor: User, ip: str | None) -> None:
-    """The order must be ``paid`` for the engine and for delivery. A hold the procurement itself
-    caused (``procurement_failed``) is lifted here; any other hold stays with its own flow."""
-    order = await lock_for_release(db, job.order_id, job.tenant_id)
-    if order.status == "paid":
-        return
-    if order.status != "manual_review":
-        raise InvalidState(
-            f"The order is {order.status}", code="order_not_open", extra={"status": order.status}
-        )
-    reason, _kind = await hold_reason(db, order)
-    if reason != "procurement_failed":
-        raise InvalidState("The order is held for another reason", code="order_held")
-    before = snapshot(order)
-    order.status = "paid"
-    order.version += 1
-    await add_event(
-        db, order, "manual_review", "paid", actor_id=actor.id, reason="procurement_resumed"
-    )
-    await _checkout_left_review(db, order, actor, ip)
-    await audit(
-        db,
-        tenant_id=order.tenant_id,
-        action="order.procurement_resumed",
-        actor_id=actor.id,
-        actor_role=actor.role,
-        target=f"order:{order.id}",
-        before=before,
-        after=snapshot(order),
-        detail={"job_id": str(job.id)},
-        ip=ip,
-    )
-
-
 async def _note(
     db: AsyncSession, job: ProcurementJob, actor: User, ip: str | None, action: str, **detail: Any
 ) -> None:
@@ -545,7 +515,7 @@ async def requery(
     if job.offer_id is None:
         raise InvalidState("This job was never sent to a supplier", code="never_sent")
     if job.state == "needs_manual":
-        await _resume_order(db, job, staff, ip)
+        await resume_order(db, job, staff, ip)
         job.step, job.attempts, job.error_code = "reconcile", 0, None
         job.next_poll_at = _now()
         await engine._transition(
@@ -574,7 +544,7 @@ async def retry(
     job = await _lock(db, staff.tenant_id, job_id)
     _need(job, ("needs_manual",), "retried")
     key_before = job.idempotency_key
-    await _resume_order(db, job, staff, ip)
+    await resume_order(db, job, staff, ip)
     charged = maybe_charged(job) and job.offer_id is not None  # judged BEFORE the code is cleared
     job.attempts, job.error_code, job.next_poll_at = 0, None, _now()
     if job.card_open_issuer and not job.card_id:
@@ -587,6 +557,40 @@ async def retry(
     await engine._transition(
         db, job, to, "manual:retry", actor_id=staff.id, actor_role=staff.role, ip=ip
     )
+    view = await _view_of(db, job)
+    await db.commit()
+    return view
+
+
+@router.post("/{job_id}/new-attempt")
+async def new_attempt(
+    job_id: uuid.UUID,
+    request: Request,
+    staff: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+    res: Resources = Depends(get_res),
+) -> dict:
+    """Place the order once more after one that failed before any charge (issue #237). Procurement
+    asks the supplier first and refuses unless nothing was charged; the stored account session is
+    used again, and another card pays unless the account was the problem."""
+    await enforce(res.redis, RATE[0], str(staff.id), RATE[1], RATE[2])
+    ip, tid = client_ip(request), staff.tenant_id
+    job = await _lock(db, tid, job_id)
+    _need(job, ("needs_manual",), "started again")
+    if "new_attempt" not in allowed_actions(job):
+        raise InvalidState("This job cannot be started again", code="retry_not_possible")
+    order = await lock_for_release(db, job.order_id, job.tenant_id)
+    if order.status != "paid":  # the same refusals as below, BEFORE the job is changed
+        reason, _kind = await hold_reason(db, order)
+        if order.status != "manual_review" or reason != "procurement_failed":
+            raise InvalidState("The order is held for another reason", code="order_held")
+    await db.rollback()  # procurement locks the same rows
+    await direct_svc.ask_new_attempt(
+        res.procurement, res.settings.procurement_token, tid, job_id, "staff"
+    )
+    await db.refresh(staff)
+    job = await _lock(db, tid, job_id)
+    await direct_svc.queue_new_attempt(db, job, staff, ip, "manual:new_attempt")
     view = await _view_of(db, job)
     await db.commit()
     return view
@@ -618,7 +622,7 @@ async def switch_source(
     shim: Any = SimpleNamespace(redis=res.redis)
     if not await engine.candidates(shim, db, order, exclude=tried):
         raise InvalidState("No other enabled source is left", code="no_other_source")
-    await _resume_order(db, job, staff, ip)
+    await resume_order(db, job, staff, ip)
     await engine._failover(
         shim, db, job, order, "manual_switch", actor_id=staff.id, actor_role=staff.role, ip=ip
     )
@@ -710,7 +714,7 @@ async def fulfil_manually(
         raise Conflict("This job is already fulfilled", code="already_fulfilled")
     _need(job, OPEN, "fulfilled by hand")
     _refuse_in_flight(job)
-    await _resume_order(db, job, staff, ip)
+    await resume_order(db, job, staff, ip)
     order = await engine.load_order(db, job.order_id)
     if order is None or order.product_id is None or order.status != "paid":
         raise InvalidState("The order cannot be fulfilled", code="order_not_open")

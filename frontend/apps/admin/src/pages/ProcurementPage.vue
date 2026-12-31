@@ -150,6 +150,7 @@ async function run(action: JobAction) {
   try {
     if (action === 'requery') await api.jobs.requery(j.id)
     else if (action === 'retry') await api.jobs.retry(j.id)
+    else if (action === 'new_attempt') await api.jobs.newAttempt(j.id)
     else await api.jobs.switchSource(j.id)
     toastOk(t('procurement.done'))
     await refreshJob(j.id)
@@ -676,6 +677,7 @@ onMounted(() => {
           <div class="actions">
             <el-button v-if="can('requery')" :loading="acting === 'requery'" @click="run('requery')">{{ t('procurement.act.requery') }}</el-button>
             <el-button v-if="can('retry')" :loading="acting === 'retry'" @click="run('retry')">{{ t('procurement.act.retry') }}</el-button>
+            <el-button v-if="can('new_attempt')" type="primary" plain :loading="acting === 'new_attempt'" @click="run('new_attempt')">{{ t('procurement.act.new_attempt') }}</el-button>
             <el-button v-if="can('switch')" :loading="acting === 'switch'" @click="run('switch')">{{ t('procurement.act.switch') }}</el-button>
             <el-button v-if="can('fulfil')" type="primary" @click="run('fulfil')">{{ t('procurement.act.fulfil') }}</el-button>
             <el-button v-if="can('fail')" type="danger" plain @click="run('fail')">{{ t('procurement.act.fail') }}</el-button>

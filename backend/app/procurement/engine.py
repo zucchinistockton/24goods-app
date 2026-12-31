@@ -418,6 +418,8 @@ async def _needs_manual(
 ) -> None:
     job.error_code = clean_detail(reason)
     job.next_poll_at = None
+    if job.kind == "direct":
+        job.progress = progress.mark_held(job.progress)
     if job.kind == "direct" and job.upstream_ref and reason in WATCH_REASONS:
         # the supplier holds an order that has not finished: keep a SLOW poll so a late
         # ``completed`` is seen (M8). Bounded by WATCH_MAX.
@@ -456,8 +458,23 @@ async def _needs_manual(
             job.tenant_id,
             TOPIC_FAILED,
             f"failed:{job.order_id}:{job.id}",
-            {"order_id": str(job.order_id), "job_id": str(job.id), "reason": job.error_code},
+            {
+                "order_id": str(job.order_id),
+                "job_id": str(job.id),
+                "reason": job.error_code,
+                # the worker may not read the job's details: it only picks the text for the buyer
+                "buyer_can_fix": await _buyer_can_fix(db, job),
+            },
         )
+
+
+async def _buyer_can_fix(db: AsyncSession, job: ProcurementJob) -> bool:
+    if job.kind != "direct" or not progress.buyer_may_retry(job):
+        return False
+    mode = await db.scalar(
+        select(SupplierOffer.params["card_mode"].astext).where(SupplierOffer.id == job.offer_id)
+    )
+    return progress.buyer_may_retry(job, auto_card=(mode or "fixed") != "fixed")
 
 
 SETTLED_CARD_CODES = frozenset(
@@ -1184,8 +1201,8 @@ async def _note_precharge_failure(
     """Count one definite pre-charge failure of a ZovoCard direct order; at
     :data:`PRECHARGE_LIMIT` within :data:`PRECHARGE_WINDOW_S` start the cool-down of that
     supplier's direct sources and leave one audit row (the API alerts staff from it)."""
-    if job.supplier_id is None:
-        return
+    if job.supplier_id is None or progress.last_problem(job.progress) in progress.CARD_INNOCENT:
+        return  # the buyer's own account was refused: it says nothing about the supplier
     try:
         key = f"rl:proc:pcf:{job.supplier_id}"
         n = int(await ctx.redis.incr(key))
@@ -1644,7 +1661,14 @@ async def _lease(ctx: ProcurementContext, job_id: uuid.UUID, tenant_id: uuid.UUI
         if mode == "submit" and job.fund_key:
             await topups.mark_sent(db, job)  # committed with the lease, before any HTTP call
         policy = (
-            await topups.policy(db, job.tenant_id, offer.supplier_id, now, exclude_job=job.id)
+            await topups.policy(
+                db,
+                job.tenant_id,
+                offer.supplier_id,
+                now,
+                exclude_job=job.id,
+                avoid=progress.avoided_cards(job.progress),
+            )
             if job.kind == "direct"
             and (
                 (_auto_card(offer) and mode == "precheck")
@@ -2709,10 +2733,14 @@ async def _direct_fatal(db: AsyncSession, job: ProcurementJob, res: Result, limi
             },
             severity="critical",
         )
-    elif code in DECLINES and job.offer_id is not None:
+    elif (
+        code in DECLINES
+        and job.offer_id is not None
+        and progress.last_problem(job.progress) not in progress.CARD_INNOCENT
+    ):
         recent = list(
-            await db.scalars(
-                select(ProcurementJob.error_code)
+            await db.execute(
+                select(ProcurementJob.error_code, ProcurementJob.progress)
                 .where(
                     ProcurementJob.tenant_id == job.tenant_id,
                     ProcurementJob.offer_id == job.offer_id,
@@ -2722,7 +2750,10 @@ async def _direct_fatal(db: AsyncSession, job: ProcurementJob, res: Result, limi
                 .limit(limit)
             )
         )
-        if len(recent) >= limit and all(c in DECLINES for c in recent):
+        if len(recent) >= limit and all(
+            c in DECLINES and progress.last_problem(p) not in progress.CARD_INNOCENT
+            for c, p in recent
+        ):
             # DURABLE: the source is disabled (a precheck / refresh cannot switch it back on and
             # routing stops); re-enabling is a staff action in the console
             await db.execute(
@@ -3561,6 +3592,106 @@ async def direct_order_state(
     if res.outcome is Outcome.FATAL and res.error_code in ("order_mismatch", "plan_mismatch"):
         state = "unknown"
     return {"state": state, "upstream_ref": res.upstream_ref or known_ref}
+
+
+async def start_new_attempt(
+    ctx: ProcurementContext, tenant_id: uuid.UUID, job_id: uuid.UUID, *, by: str
+) -> str | None:
+    """Make a held direct job ready to be sent once more (issue #237). ``None``, or why not.
+
+    Two cases. (1) Nothing was ever sent, the account session was the problem: only the stored
+    session goes. (2) The supplier order failed BEFORE any charge. The rule is the one of the
+    standby failover (ADR-054): only a ZovoCard order that is final and provably charged nothing,
+    and it is read from the vendor NOW, never taken from our row. The new attempt gets a new
+    idempotency key and client request id (:func:`_rekey`, at most ``CARD_MAX_REKEYS``) and avoids
+    the failed card unless the account was the problem.
+
+    The job stays ``needs_manual``: the caller (API) lifts the hold of the order and queues it.
+    ``by="buyer"``: the stored session is deleted, the caller seals the fresh one."""
+    async with tenant_session(ctx.maker, tenant_id) as db:
+        job = await db.scalar(
+            select(ProcurementJob).where(
+                ProcurementJob.id == job_id, ProcurementJob.tenant_id == tenant_id
+            )
+        )
+        if job is None:
+            raise LookupError("job")
+        offer = await _offer_any(db, job) if job.offer_id else None
+        if job.state != "needs_manual" or job.kind != "direct" or offer is None:
+            return "not_possible"
+        if by == "buyer" and not progress.buyer_may_retry(job, auto_card=_auto_card(offer)):
+            return "not_possible"
+        ref, key = job.upstream_ref, job.idempotency_key
+        if ref is None and not progress.never_sent(job):
+            return "not_possible"
+        if ref is not None and offer.ref.adapter != "zovocard":
+            return "not_possible"
+        spec = replace(
+            _spec(job, offer, "query", ctx.settings.direct_quote_tolerance), read_only=True
+        )
+        await db.rollback()
+    if ref is not None:
+        try:
+            res = await engine_supplier(ctx, offer.ref).query(spec)
+        except Exception as exc:
+            log.error("new attempt: order read failed error=%s", type(exc).__name__)
+            return "supplier_unreadable"
+        if res.outcome in (Outcome.RETRYABLE, Outcome.AMBIGUOUS):
+            return "supplier_unreadable"
+        if (
+            res.outcome is not Outcome.FATAL
+            or res.error_code != "order_failed_precharge"
+            or not res.precharge_clean
+        ):
+            return "maybe_charged"
+    now = utcnow()
+    async with tenant_session(ctx.maker, tenant_id) as db:
+        job = await lock_job(db, tenant_id, job_id)
+        if (
+            job is None
+            or job.state != "needs_manual"
+            or job.upstream_ref != ref
+            or job.idempotency_key != key
+            or (ref is None and job.maybe_sent)
+            or (job.lease_until is not None and job.lease_until > now)
+        ):
+            await db.rollback()
+            return "changed"  # staff or the engine acted meanwhile: their action wins
+        card = None
+        if ref is not None:
+            if not await _rekey(db, job):
+                await db.rollback()
+                return "attempts_used"
+            card = job.used_card_id or job.card_id
+            job.progress = progress.new_attempt(job.progress, ref=ref, card=card, by=by, now=now)
+            job.upstream_ref = job.upstream_status = None
+            job.maybe_sent, job.first_sent_at = False, None
+            job.card_id = job.card_last4 = job.used_card_id = job.used_last4 = None
+            job.card_candidates = job.card_candidates_at = job.card_wait_since = None
+            topups.forget(job)
+        job.preflight_expires_at = job.next_poll_at = None
+        job.step, job.attempts, job.error_code = "submit", 0, NEW_ATTEMPT_READY
+        if by == "buyer":
+            await _drop_credential(db, job)
+        await audit(
+            db,
+            tenant_id=tenant_id,
+            action="procurement.new_attempt",
+            target=f"procurement_job:{job.id}",
+            detail={
+                "order_id": str(job.order_id),
+                "from_ref": clean_detail(ref or "") or None,
+                "card_id": clean_detail(card or "", 48) or None,
+                "other_card": bool(card) and card in progress.avoided_cards(job.progress),
+                "by": by,
+            },
+            severity="warning",
+        )
+        await db.commit()
+    return None
+
+
+NEW_ATTEMPT_READY = "new_attempt_ready"  # between the vendor's answer and the queue
 
 
 async def due_jobs(ctx: ProcurementContext, limit: int = 20) -> list[tuple[uuid.UUID, uuid.UUID]]:

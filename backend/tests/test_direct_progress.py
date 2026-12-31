@@ -79,7 +79,13 @@ def _m(job_state="accepted_pending", **kw):
             "declined",
         ),
         (dict(job_state="needs_manual", status="cancelled"), "failed", 40, "failed", "cancelled"),
-        (dict(job_state="failed", status="failed_precharge"), "failed", 40, "failed", "declined"),
+        (
+            dict(job_state="failed", status="failed_precharge"),
+            "failed",
+            40,
+            "failed",
+            "not_charged",
+        ),
         (dict(job_state="failed"), "failed", 30, "failed", "not_completed"),
         (
             dict(job_state="voided", order_refunded=True, status="running"),
@@ -504,7 +510,7 @@ def test_a_captcha_wait_is_named_so_the_buyer_is_not_left_guessing():
         job_state="failed", status="failed_precharge", stage="native_captcha", sent=True
     )
     assert failed.outcome == "failed" and dp.buyer_view(failed)["note"] is None
-    assert failed.reason == "declined"
+    assert failed.reason == "not_charged"
 
     # the CDK redemption read goes through the same mapping (vendor §6.18.8c)
     assert dp.redeem_progress("pending", "native_captcha")["note"] == "verifying"

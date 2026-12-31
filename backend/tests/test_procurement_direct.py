@@ -684,7 +684,7 @@ async def test_missing_session_waits_for_the_buyer_and_resumes_after_resupply(en
     assert not job.maybe_sent and vendor.preflights == 0 and vendor.direct_executions == 0
     await env.drain()
     assert await _status(buyer, order) == "manual_review"
-    # the buyer supplies a new session (owner only), staff retry
+    # the buyer supplies a new session (owner only) and the order goes on without staff (#237)
     other, _ = await env.login("buyer")
     r = await other.post(
         f"/api/v1/orders/{order['id']}/direct-session",
@@ -693,11 +693,9 @@ async def test_missing_session_waits_for_the_buyer_and_resumes_after_resupply(en
     assert r.status_code == 404
     fresh = claude_session(new_marker())
     r = await buyer.post(f"/api/v1/orders/{order['id']}/direct-session", json={"session": fresh})
-    assert r.status_code == 200, r.text
+    assert r.status_code == 200 and r.json()["started"] is True, r.text
     r2 = await buyer.post(f"/api/v1/orders/{order['id']}/direct-session", json={"session": fresh})
     assert r2.status_code == 409 and r2.json()["error"]["code"] == "session_exists"
-    admin, _ = await env.login("admin")
-    assert (await admin.post(f"{JOBS}/{job.id}/retry", json={})).status_code == 200
     await _drive(env, dup, order, buyer)
     assert (await _job(dup, order)).state == "fulfilled" and await _creds(env, order) == 0
 

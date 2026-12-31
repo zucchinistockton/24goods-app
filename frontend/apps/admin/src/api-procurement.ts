@@ -11,7 +11,7 @@ export const DIRECT_VENDOR_PRODUCTS = ['gpt', 'claude', 'grok', 'gemini'] as con
 export type DirectVendorProduct = (typeof DIRECT_VENDOR_PRODUCTS)[number]
 
 export type Routing = 'priority' | 'round_robin'
-export type JobAction = 'requery' | 'retry' | 'switch' | 'fulfil' | 'fail' | 'void'
+export type JobAction = 'requery' | 'retry' | 'new_attempt' | 'switch' | 'fulfil' | 'fail' | 'void'
 
 export interface ProcSource {
   id: string
@@ -232,7 +232,7 @@ function clean<T extends object>(q: T): Record<string, string | number> {
 export function createProcurementApi(c: ApiClient) {
   const base = '/admin/procurement'
   const target = (product_id: string, variant_id: string | null) => clean({ product_id, variant_id })
-  const job = (id: string, action: JobAction, body?: object) => c.post<ProcJob>(`${base}/jobs/${seg(id)}/${action}`, body)
+  const job = (id: string, action: Exclude<JobAction, 'new_attempt'> | 'new-attempt', body?: object) => c.post<ProcJob>(`${base}/jobs/${seg(id)}/${action}`, body)
   return {
     sources: {
       list: (productId: string, variantId: string | null) => c.get<SourceListing>(`${base}/sources`, target(productId, variantId)),
@@ -248,6 +248,7 @@ export function createProcurementApi(c: ApiClient) {
       list: (q: { state?: string; order_id?: string; page?: number; page_size?: number }) => c.get<JobList>(`${base}/jobs`, clean(q)),
       get: (id: string) => c.get<ProcJobDetail>(`${base}/jobs/${seg(id)}`),
       requery: (id: string) => job(id, 'requery'),
+      newAttempt: (id: string) => job(id, 'new-attempt'),
       retry: (id: string) => job(id, 'retry'),
       switchSource: (id: string) => job(id, 'switch'),
       fulfil: (id: string, code: string, reason: string, card_id?: string, charge_checked?: boolean) =>

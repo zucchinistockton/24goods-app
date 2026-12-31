@@ -1213,10 +1213,11 @@ const zhCN: AdminMessages = {
       reason: '原因',
       reasonOptional: '备注（可选）',
     },
-    act: { requery: '重新查询供应商', retry: '重试', switch: '切换到下一个货源', fulfil: '人工发货', fail: '标记失败', void: '作废' },
+    act: { requery: '重新查询供应商', retry: '重试', new_attempt: '重新下单', switch: '切换到下一个货源', fulfil: '人工发货', fail: '标记失败', void: '作废' },
     confirm: {
       requery: '向供应商查询该任务的当前状态？',
       retry: '重试该任务？将沿用同一请求键，供应商不会重复扣费。',
+      new_attempt: '向供应商重新下单？系统会先向供应商查询，只有确认失败的订单没有扣款才会执行。除非是账号本身的问题，否则会换一张卡付款。',
       switch: '将该任务转到下一个货源？仅在尚未扣费时可用。',
     },
     hint: {
@@ -1326,6 +1327,8 @@ const zhCN: AdminMessages = {
       procurement_busy: '采购服务正在处理该订单，请稍后再试。',
       cost_required: '启用该货源前请填写成本估算',
       maybe_charged: '供应商可能已扣费：请先重新查询',
+      retry_not_possible: '该订单无法重新下单（次数已用完，或状态已变化）。请刷新后查看。',
+      retry_unavailable: '暂时无法向供应商查询，没有任何改动，请稍后再试。',
       no_other_source: '该商品没有其他可用货源',
       never_sent: '尚未向供应商发送任何请求',
       already_fulfilled: '该任务已完成',

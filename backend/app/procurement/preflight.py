@@ -35,7 +35,7 @@ RECHECK_AFTER_S = 1.0
 BLOCK_REASONS = frozenset(
     {
         "session_invalid", "plan_active", "purchase_not_yet", "account_blocked",
-        "upgrade_unavailable", "plan_required",
+        "upgrade_unavailable", "plan_required", "google_profile",
     }
 )  # fmt: skip
 

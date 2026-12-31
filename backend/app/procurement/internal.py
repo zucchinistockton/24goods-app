@@ -325,6 +325,35 @@ def create_procurement_app(ctx: ProcurementContext) -> Starlette:
             return _err(404, "not_found", "Job not found")
         return JSONResponse(out, headers=NO_STORE)
 
+    async def new_attempt(request: Request) -> JSONResponse:
+        """Issue #237: re-open a direct job whose supplier order failed before any charge. The
+        vendor is asked first; ``refused`` says why nothing was changed."""
+        if not _token_ok(request):
+            return _err(401, "unauthorized", "Bad internal token")
+        body = await request.body()
+        if len(body) > MAX_BODY:
+            return _err(422, "validation", "body too large")
+        try:
+            data = json.loads(body)
+            tenant_id = uuid.UUID(str(data["tenant_id"]))
+            job_id = uuid.UUID(str(data["job_id"]))
+            by = data["by"]
+            if by not in ("buyer", "staff"):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            return _err(422, "validation", "tenant_id, job_id (UUID) and by are required")
+        allowed, reset = await hit(ctx.redis, "proc:new-attempt", str(job_id), 10, 3600)
+        if not allowed:
+            return _err(429, "rate_limited", "Too many attempts", {"Retry-After": str(reset)})
+        try:
+            # shielded: a client disconnect must not cut the change off half way
+            refused = await asyncio.shield(
+                asyncio.ensure_future(engine.start_new_attempt(ctx, tenant_id, job_id, by=by))
+            )
+        except LookupError:
+            return _err(404, "not_found", "Job not found")
+        return JSONResponse({"refused": refused}, headers=NO_STORE)
+
     async def _card_call(request: Request, bucket: str, limit: int, write: bool = False):
         """Common shell of the card-pool routes (issue #29 part 2): token, size, UUIDs, rate
         limit. Returns ``(data, tenant_id, supplier_id)`` or the error response."""
@@ -487,6 +516,7 @@ def create_procurement_app(ctx: ProcurementContext) -> Starlette:
             Route("/internal/cards/reset-failed", cards_reset_failed, methods=["POST"]),
             Route("/internal/direct-order", direct_order, methods=["POST"]),
             Route("/internal/charge-check", charge_check, methods=["POST"]),
+            Route("/internal/new-attempt", new_attempt, methods=["POST"]),
             Route("/internal/sms/next", sms_next, methods=["POST"]),
             Route("/internal/regions", regions, methods=["POST"]),
             Route("/internal/half-check", half_check, methods=["POST"]),

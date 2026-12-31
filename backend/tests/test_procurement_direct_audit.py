@@ -777,9 +777,6 @@ async def test_resupply_path_leaks_nothing(env, dup, caplog):
     fresh = claude_session(marker)
     r = await buyer.post(f"/api/v1/orders/{order['id']}/direct-session", json={"session": fresh})
     assert r.status_code == 200 and marker not in r.text
-    admin, _ = await env.login("admin")
-    job = await _job(dup, order)
-    await admin.post(f"{JOBS}/{job.id}/retry", json={})
     await _drive(env, dup, order, buyer)
     assert marker not in caplog.text
     for name in ("audit_log", "outbox", "procurement_jobs", "orders"):

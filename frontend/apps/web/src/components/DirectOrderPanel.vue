@@ -66,17 +66,26 @@ async function resupply(session: string, share = false) {
   if (sending.value) return
   sending.value = true
   try {
-    await api.orders.directSession(props.orderId, session, share)
-    showSuccessToast(t('direct.resupplied'))
+    const r = await api.orders.directSession(props.orderId, session, share)
+    showSuccessToast(t(r?.started ? 'direct.retry.started' : 'direct.resupplied'))
     await load()
   } catch (e) {
     toastError(e)
+    void load() // the order may have moved on meanwhile (staff, the supplier)
   } finally {
     sending.value = false
   }
 }
 /** the server says the order is waiting for a fresh session (coarse reason key `account`) */
 const needsSession = computed(() => info.value?.progress?.reason === 'account')
+/** issue #237: the buyer solves the problem and starts the order again, without staff */
+const canRetry = computed(() => info.value?.can_retry === true && !needsSession.value)
+const profileSteps = computed(() => canRetry.value && info.value?.progress?.reason === 'payments_profile')
+const GOOGLE = {
+  payments: 'https://payments.google.com',
+  cards: 'https://payments.google.com/gp/w/u/0/home/paymentmethods',
+  play: 'https://play.google.com',
+}
 const stateText = (s: string | null) => (s && te(`direct.state.${s}`) ? t(`direct.state.${s}`) : t('direct.state.working'))
 </script>
 
@@ -98,7 +107,26 @@ const stateText = (s: string | null) => (s && te(`direct.state.${s}`) ? t(`direc
         <dd>{{ stateText(info.waiting_for_supplier ? 'waiting_for_supplier' : info.state) }}</dd>
       </div>
     </dl>
-    <template v-if="canResupply && info.state === 'needs_manual'">
+    <template v-if="canResupply && canRetry">
+      <section v-if="profileSteps" class="fix" data-testid="profile-steps">
+        <h4>{{ t('direct.retry.profileTitle') }}</h4>
+        <ol>
+          <i18n-t keypath="direct.retry.open" tag="li" scope="global">
+            <template #site><a :href="GOOGLE.payments" target="_blank" rel="noopener noreferrer">payments.google.com</a></template>
+          </i18n-t>
+          <li>{{ t('direct.retry.settings') }}</li>
+          <i18n-t keypath="direct.retry.cards" tag="li" scope="global">
+            <template #site><a :href="GOOGLE.cards" target="_blank" rel="noopener noreferrer">{{ t('direct.retry.cardsLink') }}</a></template>
+          </i18n-t>
+          <i18n-t keypath="direct.retry.export" tag="li" scope="global">
+            <template #site><a :href="GOOGLE.play" target="_blank" rel="noopener noreferrer">play.google.com</a></template>
+          </i18n-t>
+        </ol>
+        <p class="hint">{{ t('direct.retry.permanent') }}</p>
+      </section>
+      <van-button type="primary" round block class="again" :loading="sending" data-testid="retry" @click="asking = true">{{ t(profileSteps ? 'direct.retry.buttonDone' : 'direct.retry.button') }}</van-button>
+    </template>
+    <template v-else-if="canResupply && info.state === 'needs_manual'">
       <p v-if="!needsSession" class="hint">{{ t('direct.resupplyHint') }}</p>
       <van-button :plain="!needsSession" type="primary" round block :loading="sending" @click="asking = true">{{ t('direct.resupply') }}</van-button>
     </template>
@@ -132,6 +160,31 @@ const stateText = (s: string | null) => (s && te(`direct.state.${s}`) ? t(`direc
   font-weight: 600;
   text-align: end;
   word-break: break-all;
+}
+.fix {
+  margin-top: 16px;
+  font-size: 14px;
+  line-height: 1.55;
+}
+.fix h4 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  font-weight: 600;
+}
+.fix ol {
+  margin: 0;
+  padding-inline-start: 20px;
+  list-style: decimal;
+}
+.fix li + li {
+  margin-top: 6px;
+}
+.fix a {
+  color: var(--c-link, var(--c-primary));
+  text-decoration: underline;
+}
+.again {
+  margin-top: 16px;
 }
 .hint {
   margin: 12px 0;

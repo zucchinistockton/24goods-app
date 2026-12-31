@@ -125,6 +125,7 @@ async def policy(
     supplier_id: uuid.UUID,
     now: datetime,
     exclude_job: uuid.UUID | None = None,
+    avoid: frozenset[str] = frozenset(),
 ) -> FundingPolicy:
     st = await settings_of(db, tenant_id)
     spent = await spent_today(db, tenant_id, now) if st["auto_recharge"] else 0
@@ -147,7 +148,8 @@ async def policy(
         card_issuers=tuple(str(c) for c in st["zzshu_card_issuers"]),  # type: ignore[attr-defined]
         vmcardio_bins=tuple(str(b) for b in st["vmcardio_bin_priority"]),  # type: ignore[attr-defined]
         vmcardio_reserve_slots=int(st["vmcardio_reserve_slots"]),  # type: ignore[call-overload]
-        excluded_cards=await never_funding_cards(db, tenant_id, supplier_id),
+        excluded_cards=await never_funding_cards(db, tenant_id, supplier_id) | avoid,
+        avoid_cards=avoid,
     )
 
 

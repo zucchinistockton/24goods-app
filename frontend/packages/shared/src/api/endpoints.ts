@@ -319,7 +319,7 @@ export function createBuyerApi(c: ApiClient) {
       smsNumber: (id: string) => c.post<SmsView>(`/orders/${seg(id)}/sms/number`),
       /** v12 M3: supply a fresh session for a paid direct order whose first one expired or was refused. */
       directSession: (id: string, session: string, share_session = false) =>
-        c.post<unknown>(`/orders/${seg(id)}/direct-session`, share_session ? { session, share_session: true } : { session }),
+        c.post<{ ok: boolean; started?: boolean }>(`/orders/${seg(id)}/direct-session`, share_session ? { session, share_session: true } : { session }),
       confirm: (id: string) => c.post<Order>(`/orders/${seg(id)}/confirm`),
       /** v9 §6: remind the seller about a paid manual order (30 min cooldown, max 3). */
       expedite: (id: string) => c.post<Order>(`/orders/${seg(id)}/expedite`),

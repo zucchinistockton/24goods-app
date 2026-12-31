@@ -32,10 +32,18 @@ from app.core.credvault import CredentialSealer
 from app.core.errors import Conflict, InvalidState, NotFound, Unavailable, Validation
 from app.core.ratelimit import enforce
 from app.core.resources import Resources
-from app.models import HalfPriceCheck, Order, ProcurementCredential, ProcurementJob, SupplierOffer
+from app.models import (
+    HalfPriceCheck,
+    Order,
+    ProcurementCredential,
+    ProcurementJob,
+    SupplierOffer,
+    User,
+)
 from app.modules.catalog import upstream
 from app.modules.common.modes import MAX_DIRECT_QTY
 from app.modules.orders import precheck
+from app.procurement import engine
 from app.suppliers import direct_progress as dp
 from app.suppliers.direct_credential import CredentialError, validate_credential
 from app.suppliers.gpt_session import session_facts
@@ -120,7 +128,7 @@ PREFLIGHT_LIMIT = (12, 600)  # account pre-checks per buyer per 10 minutes (each
 PREFLIGHT_BLOCKS = frozenset(
     {
         "session_invalid", "plan_active", "purchase_not_yet", "account_blocked",
-        "upgrade_unavailable", "plan_required",
+        "upgrade_unavailable", "plan_required", "google_profile",
     }
 )  # fmt: skip
 _ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T[0-9:.+Z-]{4,32}$")
@@ -360,12 +368,14 @@ def info_view(
     state: str | None,
     waiting: bool = False,
     progress: dict[str, Any] | None = None,
+    can_retry: bool = False,
 ) -> dict[str, Any]:
     """What the buyer may see about a direct order: the masked account and the plan, never more.
     ``waiting_for_supplier`` is the coarse status of a job that has no funding card yet (issue
     #29): no card id, no reason, no internal detail. ``progress`` (issue #30) is the coarse step
     list from :func:`app.suppliers.direct_progress.buyer_view`: step keys, percent, outcome and a
-    reason KEY only, never a vendor code or message."""
+    reason KEY only, never a vendor code or message. ``can_retry`` (issue #237): the buyer can
+    solve the problem named by that key and start the order again with a fresh session."""
     return {
         "order_id": str(order.id),
         "account": job_mask or cred_mask,
@@ -373,7 +383,107 @@ def info_view(
         "state": state,
         "waiting_for_supplier": waiting,
         "progress": progress,
+        "can_retry": can_retry,
     }
+
+
+RETRY_REFUSED = {
+    # procurement's answer -> what the caller is told
+    "supplier_unreadable": (Unavailable, "The supplier cannot be asked right now",
+                            "retry_unavailable"),
+    "maybe_charged": (InvalidState, "The supplier may have charged this order",
+                      "maybe_charged"),
+}  # fmt: skip
+
+
+async def ask_new_attempt(
+    procurement: httpx.AsyncClient | None,
+    token: str,
+    tenant_id: uuid.UUID,
+    job_id: uuid.UUID,
+    by: str,
+) -> None:
+    """Procurement re-opens a held direct job after asking the supplier (issue #237). Raises when
+    it did not; then nothing was changed. No lock may be held here: it locks the job itself."""
+    answer: Any = None
+    if procurement is not None and len(token) >= 32:
+        try:
+            resp = await procurement.post(
+                "/internal/new-attempt",
+                json={"tenant_id": str(tenant_id), "job_id": str(job_id), "by": by},
+                headers={"X-Internal-Token": token},
+                timeout=40.0,
+            )
+            answer = resp.json() if resp.status_code == 200 else None
+            if answer is None:
+                log.warning("new attempt answer status=%d", resp.status_code)
+        except (httpx.HTTPError, ValueError) as exc:
+            log.warning("new attempt not answered (%s)", type(exc).__name__)
+    if not isinstance(answer, dict) or "refused" not in answer:
+        raise Unavailable("The supplier cannot be asked right now", code="retry_unavailable")
+    if answer["refused"] is None:
+        return
+    kind, message, code = RETRY_REFUSED.get(
+        str(answer["refused"]),
+        (InvalidState, "This order cannot be started again", "retry_not_possible"),
+    )
+    if by == "buyer" and code == "maybe_charged":  # staff have to look; the buyer needs no detail
+        message, code = "Our team has to check this order first", "retry_not_possible"
+    raise kind(message, code=code)
+
+
+async def queue_new_attempt(
+    db: AsyncSession, job: ProcurementJob, actor: User, ip: str | None, reason: str
+) -> Order:
+    """Queue a job procurement has just re-opened (the caller holds the job lock)."""
+    from app.modules.orders.resume import resume_order  # (orders.admin imports this module)
+
+    if job.state != "needs_manual" or job.error_code != engine.NEW_ATTEMPT_READY:
+        raise InvalidState("This order cannot be started again", code="retry_not_possible")
+    order = await resume_order(db, job, actor, ip)
+    job.attempts, job.error_code, job.step = 0, None, "submit"
+    job.next_poll_at = datetime.now(timezone.utc)
+    await engine._transition(
+        db, job, "queued", reason, actor_id=actor.id, actor_role=actor.role, ip=ip
+    )
+    return order
+
+
+async def retryable_job(db: AsyncSession, order: Order) -> uuid.UUID | None:
+    """The job of this order the BUYER may start again now, or ``None``."""
+    row = (
+        await db.execute(
+            select(
+                ProcurementJob.id,
+                ProcurementJob.state,
+                ProcurementJob.error_code,
+                ProcurementJob.upstream_ref,
+                ProcurementJob.upstream_status,
+                ProcurementJob.maybe_sent,
+                ProcurementJob.progress,
+                SupplierOffer.params["card_mode"].astext.label("card_mode"),
+            )
+            .join(SupplierOffer, SupplierOffer.id == ProcurementJob.offer_id)
+            .where(
+                ProcurementJob.tenant_id == order.tenant_id,
+                ProcurementJob.order_id == order.id,
+                ProcurementJob.kind == "direct",
+            )
+            .order_by(ProcurementJob.created_at)
+            .limit(1)
+        )
+    ).first()
+    if row is None or order.status not in ("paid", "manual_review"):
+        return None
+    if not dp.buyer_may_retry(row, auto_card=(row.card_mode or "fixed") != "fixed"):
+        return None
+    if order.status == "manual_review":
+        from app.modules.orders.admin import hold_reason  # (it imports this module)
+
+        reason, _kind = await hold_reason(db, order)
+        if reason != "procurement_failed":
+            return None  # held for another reason (payment, risk): staff decide
+    return row.id
 
 
 async def owner_info(db: AsyncSession, order: Order) -> dict[str, Any]:
@@ -422,6 +532,7 @@ async def owner_info(db: AsyncSession, order: Order) -> dict[str, Any]:
         )
     plan = f"{params.get('product')}/{params.get('plan')}" if params else None
     waiting = bool(row and row.state == "queued" and row.error_code == "waiting_for_card")
+    can_retry = await retryable_job(db, order) is not None
     return info_view(
         order,
         row.account_mask if row else None,
@@ -429,18 +540,21 @@ async def owner_info(db: AsyncSession, order: Order) -> dict[str, Any]:
         plan,
         row.state if row else None,
         waiting,
-        await _progress(db, order, row, params),
+        await _progress(db, order, row, params, fixable=can_retry),
+        can_retry,
     )
 
 
-async def _progress(db: AsyncSession, order: Order, row: Any, params: Any) -> dict[str, Any]:
+async def _progress(
+    db: AsyncSession, order: Order, row: Any, params: Any, *, fixable: bool = False
+) -> dict[str, Any]:
     """The buyer's step list. Our own steps come from our rows, the vendor steps from what the
     engine recorded; the mapping never raises and only ever shows a coarse reason key."""
     half = dp.is_half(params)
     done = (row.progress or {}) if row is not None else {}
     job = _JobFacts(row) if row is not None else None
     p = (
-        dp.from_job(job, half=half, order_refunded=order.status == "refunded")
+        dp.from_job(job, half=half, order_refunded=order.status == "refunded", fixable=fixable)
         if job is not None
         else dp.map_progress(job_state=None, half=half, order_refunded=order.status == "refunded")
     )
@@ -477,17 +591,21 @@ async def resupply(
     order: Order,
     session: str | None,
     *,
-    actor_id: uuid.UUID,
+    buyer: User,
     ip: str | None,
     procurement: httpx.AsyncClient | None = None,
     token: str = "",
     redis: Any = None,
     share: bool = False,
-) -> None:
+) -> bool:
     """The buyer replaces a session that expired or was rejected (the stored one is gone: the
     sweeper deletes it at a terminal state or after its maximum age). Only for the buyer's own
-    ``paid`` / ``manual_review`` direct order that has no stored session; staff then retry the
-    job. Same validation and sealing as at checkout."""
+    ``paid`` / ``manual_review`` direct order. Same validation and sealing as at checkout.
+
+    When the buyer could solve the problem alone (:func:`app.suppliers.direct_progress.
+    buyer_may_retry`) the order is started again at once and the result is ``True`` (issue #237).
+    Otherwise the session is only stored, if there is none yet, and staff retry the job."""
+    actor_id = buyer.id
     if order.delivery_mode != "upstream_direct":
         raise NotFound("Order not found")
     if order.status not in ("paid", "manual_review"):
@@ -543,6 +661,16 @@ async def resupply(
             ip=ip,
             order_id=order.id,
         )
+    job_id = await retryable_job(db, order)
+    if job_id is not None:
+        tenant_id = order.tenant_id
+        await db.rollback()  # procurement locks the job itself
+        await ask_new_attempt(procurement, token, tenant_id, job_id, "buyer")
+        await db.refresh(buyer)
+        job = await engine.lock_job(db, tenant_id, job_id)
+        if job is None:
+            raise NotFound("Order not found")
+        order = await queue_new_attempt(db, job, buyer, ip, "buyer:new_attempt")
     await store(db, sealer, order, seal)
     await audit(
         db,
@@ -551,6 +679,7 @@ async def resupply(
         actor_id=actor_id,
         actor_role="buyer",
         target=f"order:{order.id}",
-        detail={"product": vendor_product},  # never the session
+        detail={"product": vendor_product, "started": job_id is not None},  # never the session
         ip=ip,
     )
+    return job_id is not None

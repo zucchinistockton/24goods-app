@@ -334,6 +334,7 @@ class Preflight:
     quote_error_text: str = ""
     google_country: str = ""
     google_profile: bool | None = None
+    google_profile_country: str = ""
 
 
 # ---- upgrades of an existing subscription (owner 2026-11-22; vendor "upgrade-quotes")
@@ -433,6 +434,27 @@ SESSION_REJECTED_CODES = frozenset(
 PREFLIGHT_TOKEN_MAX = 32768
 
 
+# how the vendor may name the regions we sell (its format is not documented: a code or a name)
+_GOOGLE_COUNTRY: dict[str, tuple[str, ...]] = {
+    "JP": ("japan", "日本"),
+    "US": ("united states", "美国"),
+    "TR": ("turkey", "türkiye", "turkiye", "土耳其"),
+    "EG": ("egypt", "埃及"),
+}
+
+
+def google_profile_elsewhere(pf: Preflight, country: str | None) -> bool:
+    """The Google account has a payments profile of ANOTHER country than the region bought: Google
+    then refuses the purchase (vendor: ``need_user_confirm``) until the buyer closes it. Only a
+    country the vendor names counts; an unnamed one never stops an order."""
+    where = pf.google_profile_country.strip().casefold()
+    names = _GOOGLE_COUNTRY.get((country or "").upper())
+    if pf.google_profile is not True or not where or names is None:
+        return False
+    codes = set(re.findall(r"[a-z]+", where))
+    return not (str(country).lower() in codes or any(n in where for n in names))
+
+
 def parse_preflight(data: Any, parse_time: Any, *, product: str = "gpt") -> Preflight | None:
     """``POST /gpt-direct/preflight`` answer -> what the adapter needs. ``None`` = unreadable."""
     if not isinstance(data, Mapping):
@@ -473,6 +495,7 @@ def parse_preflight(data: Any, parse_time: Any, *, product: str = "gpt") -> Pref
         quote_error_text=vendor_text(data.get("quote_error")),
         google_country=vendor_text(detect.get("account_country"), 40),
         google_profile=profile if isinstance(profile, bool) else None,
+        google_profile_country=vendor_text(detect.get("profile_country"), 40),
         account_mask=mask_email(data.get("email")),
         current_plan=plan.strip().lower()[:40] if isinstance(plan, str) else None,
         expires_at=parse_time(data.get("preflight_expires_at")),

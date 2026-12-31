@@ -197,7 +197,8 @@ FREE = {
     "payment_gateways": "set_order",  # only the order of gateways that were confirmed one by one
     "payment_ops": "test_bepusdt test_gateway create_test_payment",
     "procurement_cards": "reset_failed put_rule",
-    "procurement_jobs": "mark_failed fulfil_manually requery retry switch_source void_job",
+    "procurement_jobs": "mark_failed fulfil_manually new_attempt requery retry switch_source "
+    "void_job",
     "procurement_options": "generate_variants diagnose_half_check decide_half_check put_options",
     "procurement_pricing": "apply put_settings put_target",
     "procurement_redeem": "cdk_set lookup put_settings",

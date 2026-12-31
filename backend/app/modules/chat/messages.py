@@ -72,6 +72,10 @@ SYSTEM_TEXT: dict[str, str] = {
         "Our team is taking over this order. Please do not pay again, and keep an eye on this "
         "chat: we may need to ask you something."
     ),
+    "direct_fix": (
+        "This order needs one step from you. Open the order page, follow the steps there and "
+        "start it again. You do not pay again."
+    ),
     "half_price_refused": (
         "Half price could not be granted for this account. The order will be refunded in full."
     ),

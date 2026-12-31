@@ -1065,6 +1065,8 @@ export interface DirectOrderInfo {
   waiting_for_supplier?: boolean
   /** issue #30: the coarse step list (never a vendor code or message) */
   progress?: DirectProgress | null
+  /** issue #237: the buyer can solve the problem `progress.reason` names and start the order again */
+  can_retry?: boolean
 }
 
 /** Issue #30: buyer-facing progress of a direct order or a redemption (same step model). */

@@ -277,15 +277,16 @@ async def direct_session(
     res: Resources = Depends(get_res),
 ) -> dict:
     """Replace an account session that expired or was rejected (owner only; the order must be
-    ``paid`` / ``manual_review`` and hold no session). Staff then retry the procurement job."""
+    ``paid`` / ``manual_review``). ``started``: the order runs again right away (issue #237);
+    otherwise the session is kept and staff retry the job."""
     await enforce(res.redis, "order:direct-session", str(user.id), 5, 3600)
     order = await service.get_owned(db, ref, user)
-    await direct_svc.resupply(
+    started = await direct_svc.resupply(
         db,
         res.cred_sealer,
         order,
         body.session,
-        actor_id=user.id,
+        buyer=user,
         ip=client_ip(request),
         procurement=res.procurement,
         token=res.settings.procurement_token,
@@ -293,7 +294,9 @@ async def direct_session(
         share=body.share_session,
     )
     await db.commit()
-    return {"ok": True}
+    if started:
+        await service.broadcast_order(res, db, await service.get_owned(db, ref, user))
+    return {"ok": True, "started": started}
 
 
 @router.post("/{ref}/confirm")

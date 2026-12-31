@@ -151,6 +151,8 @@ def vendor_rank(
 
 def failure_reason(status: Any) -> str:
     s = _low(status)
+    if s == "failed_precharge":  # the supplier could not finish; nobody was charged by it
+        return "not_charged"
     if s in _FAIL_PAYMENT:
         return "declined"
     if s in _FAIL_CANCEL:
@@ -158,6 +160,16 @@ def failure_reason(status: Any) -> str:
     if s == "expired":
         return "expired"
     return "not_completed"
+
+
+# ``need_user_confirm`` of a Google order: a payments profile of another region (seen 2026-12-30)
+_PROFILE_WORDS = ("支付资料", "账单档案", "付款资料", "payments profile", "payment profile")
+# problems the buyer can solve alone; the order may then run again (:func:`buyer_may_retry`)
+BUYER_FIXES = frozenset({"payments_profile", "payment_method", "session"})
+# ... and those that say nothing against the card: it is kept for the next attempt
+CARD_INNOCENT = frozenset({"payments_profile", "session", "account_flagged"})
+BUYER_ATTEMPTS = 2  # new attempts one order's buyer may start; staff can add more
+NEW_ATTEMPT = "new_attempt"  # timeline event that separates the attempts
 
 
 def vendor_problem(code: Any, msg: Any = None) -> str | None:
@@ -169,6 +181,10 @@ def vendor_problem(code: Any, msg: Any = None) -> str | None:
     m = str(msg or "").strip().lower()
     if "unusual" in c or "risk" in c:
         return "account_flagged"
+    if c == "need_user_confirm" and any(k in m for k in _PROFILE_WORDS):
+        return "payments_profile"
+    if c == "bind_failed":
+        return "payment_method"
     if any(k in c for k in ("session", "token", "login", "unauthor", "credential")) or (
         m.endswith(":401") or m.endswith(" 401") or m == "401"
     ):
@@ -182,6 +198,8 @@ def _last_failure(doc: Mapping[str, Any]) -> tuple[Any, Any]:
     if not isinstance(events, list):
         return None, None
     for e in reversed(events):
+        if isinstance(e, Mapping) and e.get("code") == NEW_ATTEMPT:
+            break  # what failed before belongs to an attempt that is over
         if isinstance(e, Mapping) and e.get("cat") == "failed" and (e.get("code") or e.get("msg")):
             return e.get("code"), e.get("msg")
     return None, None
@@ -191,7 +209,7 @@ def _attention_reason(error_code: str | None) -> str:
     c = (error_code or "").lower()
     return (
         "account"
-        if any(k in c for k in ("session", "credential", "account", "email"))
+        if any(k in c for k in ("session", "credential", "account", "email", NEW_ATTEMPT))
         else "review"
     )
 
@@ -209,10 +227,12 @@ def map_progress(
     sent: bool = False,
     order_refunded: bool = False,
     vendor_reason: str | None = None,
+    fixable: bool = False,
 ) -> Progress:
     """(our job state + vendor fields) -> the buyer's step. See the ADR in architecture.md.
     ``vendor_reason`` (:func:`vendor_problem` of the latest failed vendor event) replaces the
-    generic reason of a failed / held job so the buyer is told what to do.
+    generic reason of a failed / held job so the buyer is told what to do. ``fixable``
+    (:func:`buyer_may_retry`): the order is not over, it waits for the buyer.
 
     ``job_state`` is the procurement job state (``queued | submitting | accepted_pending |
     needs_manual | fulfilled | failed | voided | void_pending``) or None while no job exists.
@@ -231,6 +251,10 @@ def map_progress(
             "refunded",
         )
     base = _percent_before(status, stage, payment_state, funding_state, sent)
+    if not fixable and vendor_reason in ("payments_profile", "payment_method"):
+        vendor_reason = None  # these texts tell the buyer to start again: not offered here
+    if js == "needs_manual" and fixable and vendor_reason:
+        return Progress("attention", base, False, "attention", vendor_reason)
     if js in ("failed", "voided", "void_pending") or (js == "needs_manual" and vs in _FAILED):
         return Progress(
             "failed",
@@ -432,7 +456,9 @@ def record(
 # ---- from a job row ---------------------------------------------------------------------------
 
 
-def from_job(job: Any, *, half: bool = False, order_refunded: bool = False) -> Progress:
+def from_job(
+    job: Any, *, half: bool = False, order_refunded: bool = False, fixable: bool = False
+) -> Progress:
     """:func:`map_progress` for a ``ProcurementJob`` row (duck-typed: state, error_code,
     upstream_ref, first_sent_at, progress)."""
     doc = getattr(job, "progress", None) or {}
@@ -457,6 +483,96 @@ def from_job(job: Any, *, half: bool = False, order_refunded: bool = False) -> P
         sent=bool(job.upstream_ref or job.first_sent_at),
         order_refunded=order_refunded,
         vendor_reason=vendor_problem(*_last_failure(doc)),
+        fixable=fixable,
+    )
+
+
+def last_problem(doc: Mapping[str, Any] | None) -> str | None:
+    """Coarse class of the latest vendor failure of the current attempt."""
+    return vendor_problem(*_last_failure(doc or {}))
+
+
+def attempts(doc: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """The attempts of this job that are over: ``{ref, card, avoid, by}``, oldest first."""
+    rows = (doc or {}).get("attempts")
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
+def new_attempt(
+    doc: Mapping[str, Any] | None, *, ref: str, card: str | None, by: str, now: datetime
+) -> dict[str, Any]:
+    """The document at the start of a new attempt: the timeline stays for staff, the step the buyer
+    sees starts again, and the finished attempt is listed with whether its card is to be avoided
+    (anything but a problem of the buyer's own account: then another card has to pay)."""
+    why = last_problem(doc)
+    out, _ = record(
+        dict(doc or {}),
+        {"events": [{"tid": f"attempt-{ref}"[:64], "cat": NEW_ATTEMPT, "code": NEW_ATTEMPT,
+                     "msg": f"order {ref} failed before any charge; a new attempt starts ({by})"}]},
+        "engine",
+        now,
+    )  # fmt: skip
+    for key in ("v", "raw"):
+        out.pop(key, None)
+    out["reached"] = {k: v for k, v in (out.get("reached") or {}).items() if k == "paid"}
+    out["attempts"] = [
+        *attempts(doc),
+        {"ref": ref, "card": card, "avoid": bool(card) and why not in CARD_INNOCENT, "by": by},
+    ]
+    return out
+
+
+def avoided_cards(doc: Mapping[str, Any] | None) -> frozenset[str]:
+    return frozenset(str(a["card"]) for a in attempts(doc) if a.get("avoid") and a.get("card"))
+
+
+def failed_uncharged(error_code: str | None, upstream_status: str | None) -> bool:
+    """What our row says about a held direct job: its order failed before any charge and the fee and
+    the funding hold are released (``failed_precharge:<fee>:<hold>``). A hint for the buttons only:
+    the engine asks the vendor again before it starts another attempt."""
+    if error_code != "order_failed_precharge":
+        return False
+    status, *held = str(upstream_status or "").split(":")
+    return (
+        status == "failed_precharge"
+        and bool(held)
+        and all(h in ("released", "refunded", "none") for h in held)
+    )
+
+
+def mark_held(doc: Mapping[str, Any] | None) -> dict[str, Any]:
+    """The order goes to staff now. Orders held before issue #237 lack the mark: staff may have
+    solved those by hand already, so their buyers are never offered a new attempt."""
+    return {**(doc or {}), "held": True}
+
+
+def never_sent(job: Any) -> bool:
+    """Held because of the account session, before anything went to the supplier."""
+    return (
+        job.state == "needs_manual"
+        and not job.maybe_sent
+        and not job.upstream_ref
+        and _attention_reason(job.error_code) == "account"
+    )
+
+
+def buyer_may_retry(job: Any, *, auto_card: bool = True) -> bool:
+    """The buyer can solve the problem and start the next attempt without staff (a job row or the
+    same few columns). ``auto_card``: another card can be chosen; without it (a source with one
+    fixed card) an order whose card is in doubt stays with staff."""
+    doc = getattr(job, "progress", None) or {}
+    if not doc.get("held"):
+        return False
+    if never_sent(job):
+        return True
+    why = last_problem(doc)
+    return (
+        job.state == "needs_manual"
+        and bool(job.upstream_ref)
+        and failed_uncharged(job.error_code, job.upstream_status)
+        and why in BUYER_FIXES
+        and (auto_card or why in CARD_INNOCENT)
+        and sum(a.get("by") == "buyer" for a in attempts(doc)) < BUYER_ATTEMPTS
     )
 
 

@@ -1101,6 +1101,10 @@ class ZovoCardSupplier:
         # card that did open shows in the next list, which changes the key and (being usable)
         # makes another opening unnecessary
         seed = ",".join(sorted(str(c.id) for c in cards))
+        if pol.avoid_cards:
+            # a card this order must not use again is missing from ``cards`` exactly as it was
+            # before it was opened: without it in the key the vendor would hand back that card
+            seed += "|not:" + ",".join(sorted(pol.avoid_cards))
         hour = now.astimezone(timezone.utc).strftime("%Y%m%d%H")
         digest = hashlib.sha256(f"{seed}|{plan.product_code}|{hour}".encode()).hexdigest()
         key = "open:" + digest[:32]
@@ -1625,9 +1629,9 @@ class ZovoCardSupplier:
         if pf.quote_error or product == "gemini":  # why a region has no price for this account
             log.info(
                 "account check product=%s region=%s quote=%s google_country=%s "
-                "google_profile=%s quote_error=%s",
+                "google_profile=%s profile_country=%s quote_error=%s",
                 product, country, pf.quotes.get(plan), pf.google_country or "-", pf.google_profile,
-                pf.quote_error_text or "-",
+                pf.google_profile_country or "-", pf.quote_error_text or "-",
             )  # fmt: skip
         if dr.is_credit_plan(plan):  # sold ON TOP of a running plan: the opposite rules
             why = dr.credit_problem(pf)
@@ -1659,6 +1663,9 @@ class ZovoCardSupplier:
             return AccountCheck("blocked", "purchase_not_yet", **seen)
         if problem is not None:  # preflight_blocked / subscription_recovery_required
             return AccountCheck("blocked", "account_blocked", **seen)
+        if product == "gemini" and dr.google_profile_elsewhere(pf, country):
+            # Google would refuse the purchase after the buyer has paid us: say it now
+            return AccountCheck("blocked", "google_profile", **seen)
         if pf.quote_error:  # the vendor: no order while quote_error is set (temporary)
             return AccountCheck("unavailable", "quote_error", **seen)
         return AccountCheck("passed", "", **seen)

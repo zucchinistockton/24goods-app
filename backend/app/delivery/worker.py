@@ -386,12 +386,17 @@ async def handle_procure_failed(db: AsyncSession, payload: dict) -> JobResult:
         detail={"reason": detail},
         severity="warning",
     )
+    if detail in HALF_REFUSALS:
+        event = "half_price_refused"  # told plainly (a refund follows)
+    elif payload.get("buyer_can_fix") is True:
+        event = "direct_fix"  # issue #237: the order page lets the buyer start it again
+    else:
+        event = "manual_review"
     msg = await post_system(
         db,
         tenant_id=order.tenant_id,
         conversation_id=order.conversation_id,
-        # the buyer is told plainly that half price was not granted (a refund follows)
-        event="half_price_refused" if detail in HALF_REFUSALS else "manual_review",
+        event=event,
         order_id=str(order.id),
     )
     result = JobResult(order)

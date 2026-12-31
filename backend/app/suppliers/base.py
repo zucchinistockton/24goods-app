@@ -281,6 +281,9 @@ class FundingPolicy:
     # never count as "a card that can pay" - which kept the plan in stock, stopped a new card being
     # opened, and parked a paid order for the whole card wait (2026-12-19).
     excluded_cards: frozenset[str] = frozenset()
+    # cards an earlier attempt of THIS order failed on (a clean refusal, nothing charged): the new
+    # attempt pays with another card. Also part of ``excluded_cards``
+    avoid_cards: frozenset[str] = frozenset()
 
 
 class Leftover(Decimal):

@@ -1214,10 +1214,11 @@ export default {
       reason: 'Reason',
       reasonOptional: 'Note (optional)',
     },
-    act: { requery: 'Re-query supplier', retry: 'Retry', switch: 'Switch to next source', fulfil: 'Fulfil manually', fail: 'Mark failed', void: 'Void' },
+    act: { requery: 'Re-query supplier', retry: 'Retry', new_attempt: 'Place the order again', switch: 'Switch to next source', fulfil: 'Fulfil manually', fail: 'Mark failed', void: 'Void' },
     confirm: {
       requery: 'Ask the supplier for the current state of this job?',
       retry: 'Retry this job? The same request key is reused, so the supplier cannot charge twice.',
+      new_attempt: 'Place the supplier order again? The supplier is asked first, and nothing happens unless it says the failed order was not charged. Another card pays, unless the account was the problem.',
       switch: 'Move this job to the next source? Only possible because nothing was charged.',
     },
     hint: {
@@ -1327,6 +1328,8 @@ export default {
       procurement_busy: 'Procurement is working on this order right now. Try again in a moment.',
       cost_required: 'Enter a cost estimate before switching this source on',
       maybe_charged: 'The supplier may have charged already: re-query first',
+      retry_not_possible: 'This order cannot be placed again (the attempts are used up, or it changed meanwhile). Reload and check its state.',
+      retry_unavailable: 'The supplier could not be asked. Nothing was changed; try again in a minute.',
       no_other_source: 'There is no other usable source for this product',
       never_sent: 'Nothing was sent to the supplier yet',
       already_fulfilled: 'This job is already fulfilled',
