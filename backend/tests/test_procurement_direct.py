@@ -252,57 +252,26 @@ async def test_gpt_session_of_realistic_size_is_accepted_and_delivered(env, dup)
     assert await _creds(env) == 0
 
 
-def _unread_google(vendor):
-    """2026-12-31, live: the vendor accepts the sign-in but reads nothing about the account (its own
-    page shows every field as "not provided by upstream") and still takes the order."""
-    vendor.direct_quote_error = "no price for real.name@gmail.com (profile US) " + "s" * 60
+async def test_a_google_sign_in_the_vendor_cannot_read_never_pays(env, dup, caplog):
+    """2026-12-31, live: exports from Incognito are rejected by Google. The buyer has to hear how to
+    export again BEFORE paying; staff read the vendor's reason, without the address."""
+    vendor = _vendor()
+    vendor.direct_quote_error = "rejected for real.name@gmail.com (profile US) " + "s" * 60
     vendor.preflight_over = {
         "currentPlan": None,
         "gemini_prices": None,
         "gemini_detect": {"account_country": "United States", "has_profile": True},
     }
-
-
-@pytest.mark.parametrize("country", ["US", "JP", "TR", "EG"])
-async def test_a_google_account_the_vendor_cannot_read_is_still_served(env, dup, country, caplog):
-    vendor = _vendor()
-    _unread_google(vendor)
-    await _zovo(dup, vendor, {**GEMINI, "payment_country": country})
-    with caplog.at_level("INFO"):
-        buyer, order = await dup.paid_direct(google_session(new_marker()))
-    line = next(m for m in caplog.messages if m.startswith("account check product=gemini"))
-    assert f"region={country} quoted=False google_country=United States google_prof" in line
-    assert "no price for [mail] (profile US) [...]" in line and "real.name" not in caplog.text
-    await _drive(env, dup, order, buyer)
-    job = await _job(dup, order)
-    assert job.state == "fulfilled" and vendor.direct_executions == 1
-
-
-async def test_the_list_price_still_has_to_fit_the_budget(env, dup):
-    """No price for the account is no blank cheque: the region's list price is checked instead."""
-    vendor = _vendor()
-    _unread_google(vendor)
-    await _zovo(dup, vendor, {**GEMINI, "payment_country": "TR"})
-    await _sql(env, "UPDATE supplier_offers SET cost_estimate = 5")
-    _buyer, order = await dup.paid_direct(google_session(new_marker()))
-    await _settle(dup)
-    job = await _job(dup, order)
-    assert (job.state, job.error_code) == ("needs_manual", "quote_over_bound")
-    assert vendor.direct_executions == 0
-
-
-async def test_a_google_account_without_any_price_never_pays(env, dup, monkeypatch):
-    from app.suppliers.zovocard import direct as dr
-
-    monkeypatch.setattr(dr, "gemini_region_prices", lambda *_: {})  # nothing listed either
-    vendor = _vendor()
-    _unread_google(vendor)
     await _zovo(dup, vendor, {**GEMINI, "payment_country": "TR"})
     buyer, _ = await env.login("buyer")
     body = {"product_id": str(dup.product.id), "qty": 1, "session": google_session(new_marker())}
-    r = await buyer.post("/api/v1/orders", json=body)
-    assert r.status_code == 503 and r.json()["error"]["code"] == "preflight_region_unpriced"
+    with caplog.at_level("INFO"):
+        r = await buyer.post("/api/v1/orders", json=body)
+    assert r.status_code == 503 and r.json()["error"]["code"] == "preflight_google_unread"
     assert await env.scalar("SELECT count(*) FROM orders") == 0 and not vendor.direct_orders
+    line = next(m for m in caplog.messages if m.startswith("account check product=gemini"))
+    assert "region=TR quote=None google_country=United States google_profile=True" in line
+    assert "rejected for [mail] (profile US) [...]" in line and "real.name" not in caplog.text
 
 
 async def test_a_chatgpt_account_without_a_price_is_still_refused(env, dup):

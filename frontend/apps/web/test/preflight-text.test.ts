@@ -28,9 +28,9 @@ describe('account check refusals (issue #210)', () => {
   })
 })
 
-describe('a Google account without a price in the region', () => {
-  it('is a refusal with its own advice, and the session is not to blame', () => {
-    expect(isPreflightRefusal(new ApiError('preflight_region_unpriced', 'm', 503))).toBe(true)
-    expect(say('preflight_region_unpriced')).toEqual({ text: 'fallback:preflight_region_unpriced', repaste: false })
+describe('a Google sign-in the supplier cannot use', () => {
+  it('is a refusal with its own advice', () => {
+    expect(isPreflightRefusal(new ApiError('preflight_google_unread', 'm', 503))).toBe(true)
+    expect(say('preflight_google_unread')).toEqual({ text: 'fallback:preflight_google_unread', repaste: false })
   })
 })

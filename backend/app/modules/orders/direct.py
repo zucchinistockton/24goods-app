@@ -168,9 +168,9 @@ async def preflight(
     ``preflight:<nonce>``; nothing is stored). Returns the seal marked ``passed``; otherwise raises
     ``preflight_<reason>`` (422: ``session_invalid`` / ``plan_active`` / ``purchase_not_yet`` /
     ``plan_required`` / ``account_blocked``) or ``preflight_unavailable`` (503: procurement or the
-    vendor could not answer; fail closed, the buyer tries again) or ``preflight_region_unpriced``
-    (503, Google only: no price for this account in the chosen region). A refusal is audited
-    (reason only).
+    vendor could not answer; fail closed, the buyer tries again) or ``preflight_google_unread``
+    (503, Google only: the exported sign-in does not let the vendor read the account). A refusal
+    is audited (reason only).
 
     ``key`` (:func:`precheck.key`): the check that already ran, or is running, for this very buyer,
     product and session answers this call too (issue #191). ``None`` always asks the vendor."""
@@ -256,10 +256,10 @@ async def preflight(
             if v
         } or None
     if reason == "unavailable" and seal.product == "gemini" and out and vendor == "quote_error":
-        # the account is fine but has no price in this region: "try again later" sent a buyer in
-        # circles (2026-12-31, Turkey), another region is what can help
+        # the vendor could not read the account: Google rejects a sign-in exported from Incognito
+        # (2026-12-31). "Try again later" sent a buyer in circles; a fresh export is what helps
         raise Unavailable(
-            "No price for this account in this region", code="preflight_region_unpriced"
+            "The Google account could not be read with this sign-in", code="preflight_google_unread"
         )
     if reason == "unavailable":
         raise Unavailable(

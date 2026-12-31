@@ -132,7 +132,7 @@ export const API_ERROR_CODES = [
   'preflight_session_invalid',
   'preflight_plan_active',
   'preflight_plan_required',
-  'preflight_region_unpriced',
+  'preflight_google_unread',
   'preflight_purchase_not_yet',
   'preflight_upgrade_unavailable',
   'preflight_account_blocked',
