@@ -64,9 +64,12 @@ async def test_an_order_placed_during_the_check_joins_it(env, dup, monkeypatch):
     buyer, _ = await env.login("buyer")
     calls = _slow(env, monkeypatch, 0.5)
     session = gpt_session(new_marker())
-    checked, ordered = await asyncio.gather(
-        _check(buyer, dup, session), _attempt(buyer, dup, session)
-    )
+    check = asyncio.create_task(_check(buyer, dup, session))
+    async with asyncio.timeout(5):
+        while not calls:  # the check is under way: only then does the buyer order
+            await asyncio.sleep(0.01)
+    ordered = await _attempt(buyer, dup, session)
+    checked = await check
     assert checked.status_code == 200 and ordered.status_code == 200, ordered.text
     assert len(calls) == 1 and vendor.preflights == 1
 
