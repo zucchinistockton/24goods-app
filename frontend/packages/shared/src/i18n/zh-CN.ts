@@ -105,6 +105,7 @@ const zhCN: MessageSchema = {
     preflight_session_invalid: '该会话已失效。重新登录本店没有用：请打开需要开通套餐的账号所在网站（例如 chatgpt.com），先退出登录，再重新登录，然后复制新的会话粘贴到这里。您尚未被扣款。',
     preflight_plan_active: '该账号已有生效中的套餐，暂时无法开通此套餐。您尚未被扣款。',
     preflight_plan_required: 'Codex 额度只能充值到已开通 Plus 或 Pro 的 ChatGPT 个人账号。请先为该账号开通套餐，或换一个账号。您尚未被扣款。',
+    preflight_region_unpriced: '您的 Google 登录有效，但该账号在所选地区暂时无法获取价格。请选择其他地区（例如日本或美国），再粘贴同样的内容；也可以联系客服协助。您尚未被扣款。',
     preflight_purchase_not_yet: '该账号暂时还不能开通新套餐，请稍后再试。您尚未被扣款。',
     preflight_upgrade_unavailable: '该账号暂时无法升级到所选套餐。您尚未被扣款。',
     preflight_account_blocked: '该账号目前无法开通，请联系客服。您尚未被扣款。',

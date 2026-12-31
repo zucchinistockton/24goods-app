@@ -252,6 +252,29 @@ async def test_gpt_session_of_realistic_size_is_accepted_and_delivered(env, dup)
     assert await _creds(env) == 0
 
 
+async def test_a_google_account_without_a_price_here_is_told_to_change_region(env, dup, caplog):
+    """2026-12-31: a buyer was sent in circles ("try again later") for Turkey, and the vendor's
+    reason was dropped. The buyer hears what can help, staff read why, no address is logged."""
+    vendor = _vendor()
+    vendor.direct_quote_error = "Turkey: no price for real.name@gmail.com (profile US) " + "s" * 60
+    vendor.preflight_over = {
+        "gemini_prices": None,
+        "gemini_detect": {"account_country": "United States", "has_profile": True},
+    }
+    params = {**GEMINI, "payment_country": "TR", "payment_currency": "USD"}
+    await _zovo(dup, vendor, params)
+    buyer, _ = await env.login("buyer")
+    body = {"product_id": str(dup.product.id), "qty": 1, "session": google_session(new_marker())}
+    with caplog.at_level("INFO"):
+        r = await buyer.post("/api/v1/orders", json=body)
+    assert r.status_code == 503 and r.json()["error"]["code"] == "preflight_region_unpriced"
+    assert await env.scalar("SELECT count(*) FROM orders") == 0 and not vendor.direct_orders
+    (line,) = [m for m in caplog.messages if m.startswith("account check product=gemini")]
+    assert "region=TR quoted=False google_country=United States google_profile=True" in line
+    assert "Turkey: no price for [mail] (profile US) [...]" in line
+    assert "real.name" not in caplog.text
+
+
 @pytest.mark.parametrize("country", ["US", "JP", "TR", "EG"])
 async def test_gemini_order_from_checkout_to_delivery(env, dup, country):
     """2026-12-30: every layer knew Gemini except the database, so no order could be placed."""

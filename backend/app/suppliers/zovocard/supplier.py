@@ -1622,6 +1622,13 @@ class ZovoCardSupplier:
             "current_plan": pf.current_plan,
             "can_purchase_at": pf.can_purchase_at.isoformat() if pf.can_purchase_at else None,
         }
+        if pf.quote_error or product == "gemini":  # why a region has no price for this account
+            log.info(
+                "account check product=%s region=%s quoted=%s google_country=%s "
+                "google_profile=%s quote_error=%s",
+                product, country, plan in pf.quotes, pf.google_country or "-", pf.google_profile,
+                pf.quote_error_text or "-",
+            )  # fmt: skip
         if dr.is_credit_plan(plan):  # sold ON TOP of a running plan: the opposite rules
             why = dr.credit_problem(pf)
             log.info(  # no account data: how the vendor answers a subscribed account

@@ -27,3 +27,10 @@ describe('account check refusals (issue #210)', () => {
     expect(say('preflight_plan_active', { current_plan: '<b>', can_purchase_at: 'soon' }).text).toBe('fallback:preflight_plan_active')
   })
 })
+
+describe('a Google account without a price in the region', () => {
+  it('is a refusal with its own advice, and the session is not to blame', () => {
+    expect(isPreflightRefusal(new ApiError('preflight_region_unpriced', 'm', 503))).toBe(true)
+    expect(say('preflight_region_unpriced')).toEqual({ text: 'fallback:preflight_region_unpriced', repaste: false })
+  })
+})

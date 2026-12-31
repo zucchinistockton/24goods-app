@@ -168,8 +168,9 @@ async def preflight(
     ``preflight:<nonce>``; nothing is stored). Returns the seal marked ``passed``; otherwise raises
     ``preflight_<reason>`` (422: ``session_invalid`` / ``plan_active`` / ``purchase_not_yet`` /
     ``plan_required`` / ``account_blocked``) or ``preflight_unavailable`` (503: procurement or the
-    vendor could not answer; fail closed, the buyer tries again). A refusal is audited (reason
-    only).
+    vendor could not answer; fail closed, the buyer tries again) or ``preflight_region_unpriced``
+    (503, Google only: no price for this account in the chosen region). A refusal is audited
+    (reason only).
 
     ``key`` (:func:`precheck.key`): the check that already ran, or is running, for this very buyer,
     product and session answers this call too (issue #191). ``None`` always asks the vendor."""
@@ -214,6 +215,7 @@ async def preflight(
         reason = reason if reason in PREFLIGHT_BLOCKS else "account_blocked"
     else:
         reason = "unavailable"
+    vendor = str((out or {}).get("reason") or "")[:48]
     same = reason == "session_invalid" and await precheck.seen_before(redis, key)
     await audit(
         db,
@@ -224,7 +226,7 @@ async def preflight(
         target=f"order:{order_id}" if order_id else f"product:{product_id}",
         detail={
             "reason": reason,
-            "vendor_reason": str((out or {}).get("reason") or "")[:48] or None,
+            "vendor_reason": vendor or None,
             "variant_id": str(variant_id) if variant_id else None,
             # issue #210: enough to explain a refusal later without the session itself
             "vendor_code": str((out or {}).get("detail") or "")[:48] or None,
@@ -253,6 +255,12 @@ async def preflight(
             }.items()
             if v
         } or None
+    if reason == "unavailable" and seal.product == "gemini" and out and vendor == "quote_error":
+        # the account is fine but has no price in this region: "try again later" sent a buyer in
+        # circles (2026-12-31, Turkey), another region is what can help
+        raise Unavailable(
+            "No price for this account in this region", code="preflight_region_unpriced"
+        )
     if reason == "unavailable":
         raise Unavailable(
             "The account check is not available right now", code="preflight_unavailable"

@@ -16,6 +16,7 @@ buyer supplied. This module holds no I/O and never sees a credential except as a
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -328,6 +329,11 @@ class Preflight:
     # price (§6.18.3 [V]: a map ``{"plus_half": {"eligible": ..., "amount_minor": ...}}``)
     promotions: tuple[str, ...] = ()
     promos: Mapping[str, Promo] = field(default_factory=dict)
+    # staff log only: the vendor's words behind ``quote_error``, and what Gemini's ``gemini_detect``
+    # says about the Google account (its country; whether a payments profile exists)
+    quote_error_text: str = ""
+    google_country: str = ""
+    google_profile: bool | None = None
 
 
 # ---- upgrades of an existing subscription (owner 2026-11-22; vendor "upgrade-quotes")
@@ -459,8 +465,14 @@ def parse_preflight(data: Any, parse_time: Any, *, product: str = "gpt") -> Pref
                 quotes[key] = (minor, cur.upper()[:3], exp)
     for key, quote in _gemini_quotes(data.get("gemini_prices")).items():
         quotes.setdefault(key, quote)  # a real ``quotes`` entry always wins
+    detect = data.get("gemini_detect")
+    detect = detect if isinstance(detect, Mapping) else {}
+    profile = detect.get("has_profile")
     return Preflight(
         token=token or None,
+        quote_error_text=vendor_text(data.get("quote_error")),
+        google_country=vendor_text(detect.get("account_country"), 40),
+        google_profile=profile if isinstance(profile, bool) else None,
         account_mask=mask_email(data.get("email")),
         current_plan=plan.strip().lower()[:40] if isinstance(plan, str) else None,
         expires_at=parse_time(data.get("preflight_expires_at")),
@@ -738,6 +750,14 @@ def order_card(order: Any) -> tuple[str | None, str | None]:
     if cid is None and raw not in (None, "", 0):
         return INVALID_CARD, None  # reported, but not a card id we can use: never guessed at
     return (str(cid) if cid is not None else None), last4_of(order.get("card_last_four"))
+
+
+def vendor_text(v: Any, limit: int = 160) -> str:
+    """Vendor prose for the staff log, any language: no address, no long token, one line."""
+    s = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False) if v else ""
+    s = re.sub(r"\S*@\S*", "[mail]", s[:2000])
+    s = re.sub(r"[A-Za-z0-9_\-./+=%]{25,}", "[...]", s)  # a cookie, a token or a URL
+    return re.sub(r"[^\w .,:;()\[\]/-]+", " ", s).strip()[:limit]
 
 
 def clean_reason(v: Any) -> str:
