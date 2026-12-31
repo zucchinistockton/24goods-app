@@ -4,6 +4,7 @@ import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { flattenMessages } from '@24goods/shared'
 import { messages } from '../src/i18n'
+import { orderMessages } from '../src/i18n/order'
 
 function walk(dir: string, out: string[] = []): string[] {
   for (const f of readdirSync(dir)) {
@@ -17,8 +18,9 @@ function walk(dir: string, out: string[] = []): string[] {
 describe('i18n key usage', () => {
   it('every static t()/te() key used by the web app and shared UI exists in en and zh-CN', () => {
     const files = [...walk(join(__dirname, '../src')), ...walk(join(__dirname, '../../../packages/shared/src'))]
-    const en = flattenMessages(messages.en)
-    const zh = flattenMessages(messages['zh-CN'])
+    // the texts of the order page are loaded with it (src/i18n/order)
+    const en = { ...flattenMessages(messages.en), ...flattenMessages(orderMessages.en) }
+    const zh = { ...flattenMessages(messages['zh-CN']), ...flattenMessages(orderMessages['zh-CN']) }
     const missing: string[] = []
     for (const f of files) {
       const src = readFileSync(f, 'utf8')

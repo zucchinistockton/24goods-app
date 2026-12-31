@@ -1,10 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { diffMessageKeys, flattenMessages, placeholders, type MessageTree } from '@24goods/shared'
+import { diffMessageKeys, flattenMessages, mergeMessageTrees, placeholders, type MessageTree } from '@24goods/shared'
 import en from '../src/i18n/en'
 import zhCN from '../src/i18n/zh-CN'
+import { orderMessages } from '../src/i18n/order'
 
-const a = en as unknown as MessageTree
-const b = zhCN as unknown as MessageTree
+const tree = (m: unknown) => m as MessageTree
+// with the texts that are loaded together with the order page
+const a = mergeMessageTrees(tree(en), tree(orderMessages.en))
+const b = mergeMessageTrees(tree(zhCN), tree(orderMessages['zh-CN']))
 
 describe('web i18n', () => {
   it('zh-CN has exactly the keys of en', () => {
@@ -29,7 +32,11 @@ describe('web i18n', () => {
 describe('web i18n messages compile with vue-i18n', () => {
   it('every merged message (shared + app, both locales) renders without compile errors', async () => {
     const { createI18n } = await import('vue-i18n')
-    const { messages } = await import('../src/i18n')
+    const { messages: base } = await import('../src/i18n')
+    const messages = {
+      en: mergeMessageTrees(tree(base.en), tree(orderMessages.en)),
+      'zh-CN': mergeMessageTrees(tree(base['zh-CN']), tree(orderMessages['zh-CN'])),
+    }
     const errors: string[] = []
     for (const loc of ['en', 'zh-CN'] as const) {
       const i18n = createI18n({

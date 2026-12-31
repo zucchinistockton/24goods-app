@@ -36,6 +36,32 @@ button {
 a {
   color: inherit;
 }
+/* text written by staff (product details, instructions, articles, announcements): Vant's reset takes
+   the look of links and lists away, so a link read as plain words and steps had no numbers */
+.safe-html a {
+  color: var(--c-info-ink);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.safe-html ol,
+.safe-html ul {
+  margin: 0 0 12px;
+  padding-inline-start: 22px;
+}
+.safe-html ol {
+  list-style: decimal;
+}
+.safe-html ul {
+  list-style: disc;
+}
+.safe-html li + li {
+  margin-top: 4px;
+}
+.safe-html h3 {
+  margin: 20px 0 8px;
+  font-size: 15px;
+  color: var(--c-text);
+}
 :focus-visible {
   /* ring + halo in opposite tones: visible on the surface and on yellow primary buttons (WCAG 1.4.11) */
   outline: 2px solid var(--c-focus-ring);

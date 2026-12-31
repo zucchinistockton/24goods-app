@@ -5,6 +5,7 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import '../i18n/order'
 import type { DirectOrderInfo } from '@24goods/shared'
 import { api } from '../api'
 import DirectProgress from './DirectProgress.vue'
@@ -180,7 +181,7 @@ const stateText = (s: string | null) => (s && te(`direct.state.${s}`) ? t(`direc
   margin-top: 6px;
 }
 .fix a {
-  color: var(--c-link, var(--c-primary));
+  color: var(--c-info-ink);
   text-decoration: underline;
 }
 .again {

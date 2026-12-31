@@ -6,6 +6,7 @@
  */
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import '../i18n/order'
 import { stepGlyph, stepStateKey } from '../lib/progressUi'
 import { normaliseProgress, progressTone, stepTime, type DirectProgress } from '@24goods/shared'
 
