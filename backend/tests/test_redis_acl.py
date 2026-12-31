@@ -68,17 +68,25 @@ async def test_sms_cooling_and_streak_work_under_the_acl(
     params = {"cool_no_code_streak": 2, "cool_no_code_min": 5}
     caplog.set_level(logging.WARNING, logger="app.procurement.sms")
 
-    assert await sms._cooled(ctx, pid, [182, 52]) == set()  # MGET
-    assert not await sms._streak(ctx, pid, 182, params, code=False)  # INCR + EXPIRE
-    assert await sms._streak(ctx, pid, 182, params, code=False)  # DEL + SET ... EX
-    assert await sms._cooled(ctx, pid, [182, 52]) == {182}
-    assert 0 < int(await services.redis.ttl(sms.COOL.format(product=pid, country=182))) <= 300
-    assert await services.redis.get(sms.STREAK.format(product=pid, country=182)) is None
+    sup, other = uuid.uuid4(), uuid.uuid4()
+    pairs = [(sup, 182), (other, 182), (sup, 52)]
+    keys = {"product": pid, "supplier": sup}
+    assert await sms._cooled(ctx, pid, pairs) == set()  # MGET
+    assert not await sms._streak(ctx, pid, (sup, 182), params, code=False)  # INCR + EXPIRE
+    assert await sms._streak(ctx, pid, (sup, 182), params, code=False)  # DEL + SET ... EX
+    # ADR-088: only this supplier rests in this country, the other one goes on
+    assert await sms._cooled(ctx, pid, pairs) == {(sup, 182)}
+    assert 0 < int(await services.redis.ttl(sms.COOL.format(**keys, country=182))) <= 300
+    assert await services.redis.get(sms.STREAK.format(**keys, country=182)) is None
 
     # a code resets the streak of that route
-    assert not await sms._streak(ctx, pid, 52, params, code=False)
-    assert not await sms._streak(ctx, pid, 52, params, code=True)
-    assert await services.redis.get(sms.STREAK.format(product=pid, country=52)) is None
+    assert not await sms._streak(ctx, pid, (sup, 52), params, code=False)
+    assert not await sms._streak(ctx, pid, (sup, 52), params, code=True)
+    assert await services.redis.get(sms.STREAK.format(**keys, country=52)) is None
+
+    # a supplier that does not answer goes last for a while
+    await sms._set_flag(ctx, sms.DOWN.format(supplier=sup), sms.DOWN_S)
+    assert await sms._down(ctx, [sup, other]) == {sup}
     assert not [r for r in caplog.records if r.name == "app.procurement.sms"]
 
 
