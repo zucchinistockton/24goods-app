@@ -1301,12 +1301,14 @@ async def test_required_endpoint_is_rate_limited(env, hp):
     await _setup(env, hp)
     buyer, _ = await env.login("buyer")
     codes = []
-    for _ in range(62):
+    for _ in range(122):  # 60 per clock minute: the minute may turn over once in between
         r = await buyer.get(
             f"{API}/half-checks/required", params={"product_id": str(hp.product.id)}
         )
         codes.append(r.status_code)
-    assert 429 in codes and codes[0] == 200
+        if r.status_code == 429:
+            break
+    assert codes[-1] == 429 and codes[0] == 200 and len(codes) > 60
 
 
 async def test_catalog_decorate_reads_the_half_flag_with_one_query_per_product(env, hp):
