@@ -92,7 +92,7 @@ class FakeAvan:
         if path == "/sms/quotes":
             price = self.prices.get(body["country"])
             if price is None:
-                return err(409, "SMS_OUT_OF_STOCK")
+                return err(503, "SMS_UNAVAILABLE")  # as seen live for Japan
             qid = str(uuid.uuid4())
             self.quotes[qid] = body["country"]
             return ok({"id": qid, "price": price, "expiresAt": _iso(-60)} | body)

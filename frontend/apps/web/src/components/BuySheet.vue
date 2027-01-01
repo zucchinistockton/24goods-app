@@ -8,6 +8,7 @@ import {
   priceParts,
   multiplyAmount,
   type BuyerInputConfig,
+  type DirectProduct,
   type HalfCheckMethod,
   type InstantCredentials,
   type ProductSummary,
@@ -18,6 +19,7 @@ import { useSiteStore } from '../stores/site'
 import BuyerInputSheet from './BuyerInputSheet.vue'
 import CheckoutWait from './CheckoutWait.vue'
 import DirectSessionSheet from './DirectSessionSheet.vue'
+import TelegramNameSheet from './TelegramNameSheet.vue'
 import HalfCheckSheet from './HalfCheckSheet.vue'
 import VariantPicker from './VariantPicker.vue'
 import FeeLines from './FeeLines.vue'
@@ -83,27 +85,31 @@ const halfMethod = ref<HalfCheckMethod | null>(null)
  * The order-information form config. A summary without the field (an older cached list, a chat
  * card) is "unknown", not "off": fetch the product before any order can be placed (issue 49 B).
  */
-const resolved = ref<{ id: string; config: BuyerInputConfig | null } | null>(null)
+const resolved = ref<{ id: string; config: BuyerInputConfig | null; kind: DirectProduct | null } | null>(null)
 const resolving = ref(false)
 const resolveFailed = ref(false)
 /** v11 W1: the variant picked in this sheet (products with variants are bought through one). */
 const variantSel = ref<string | null>(null)
+/** everything this sheet asks for is known. A list does not name the kind of a direct product, which
+ *  decides between an account session and a Telegram user name (ADR-091) */
+const isKnown = (x: Pick<ProductSummary, 'buyer_input' | 'delivery_mode' | 'direct_product'>) =>
+  x.buyer_input !== undefined && (x.delivery_mode !== 'upstream_direct' || x.direct_product !== undefined)
 const base = computed(() => {
   const x = props.product
-  if (!x || x.buyer_input !== undefined) return x
-  return resolved.value?.id === x.id ? { ...x, buyer_input: resolved.value.config } : x
+  if (!x || isKnown(x)) return x
+  return resolved.value?.id === x.id ? { ...x, buyer_input: resolved.value.config, direct_product: resolved.value.kind } : x
 })
 const variant = computed(() => findVariant(base.value, variantSel.value))
 const p = computed(() => (base.value ? withVariant(base.value, variant.value) : base.value))
-const configKnown = computed(() => p.value?.buyer_input !== undefined)
+const configKnown = computed(() => !!p.value && isKnown(p.value))
 async function resolveConfig() {
   const x = props.product
-  if (!x || x.buyer_input !== undefined || resolving.value) return
+  if (!x || isKnown(x) || resolving.value) return
   resolving.value = true
   resolveFailed.value = false
   try {
     const full = await api.product(x.id)
-    if (props.product?.id === x.id) resolved.value = { id: x.id, config: full.buyer_input ?? null }
+    if (props.product?.id === x.id) resolved.value = { id: x.id, config: full.buyer_input ?? null, kind: full.direct_product ?? null }
   } catch {
     resolveFailed.value = true
   } finally {
@@ -120,6 +126,8 @@ const canSubmit = computed(
 const price = computed(() => (p.value ? priceParts(p.value.price, p.value.currency, locale.value) : null))
 /** A direct product is applied to ONE account: one unit, and the account session comes with the order. */
 const isDirect = computed(() => p.value?.delivery_mode === 'upstream_direct')
+/** ADR-091: a gift to a user name; there is no session to ask for */
+const isTelegram = computed(() => isDirect.value && p.value?.direct_product === 'telegram')
 // a direct top-up is one account, a half-price plan one unit per check (issue #54 F5)
 const isSms = computed(() => p.value?.delivery_mode === 'upstream_sms')
 const maxQty = computed(() => (p.value && !isDirect.value && !isSms.value && !needsHalf.value ? maxOrderQty(p.value) : 1))
@@ -207,7 +215,7 @@ async function placeOrder() {
  *  it in a dialog (not a toast that vanishes) and offer a fresh paste when the session is the problem. */
 async function preflightRefused(e: ApiError) {
   const { text: msg, repaste } = preflightRefusal(e, t, locale.value, errorText)
-  const again = await ask(t('direct.preflight.title'), () => h(SiteText, { text: msg }), repaste ? t('direct.pasteAgain') : t('common.ok'), repaste ? t('common.cancel') : undefined)
+  const again = await ask(t('direct.preflight.title'), () => h(SiteText, { text: msg }), repaste ? t(isTelegram.value ? 'direct.telegram.change' : 'direct.pasteAgain') : t('common.ok'), repaste ? t('common.cancel') : undefined)
   if (again && repaste && isDirect.value) {
     pendingGuest = false
     showSession.value = true
@@ -349,7 +357,7 @@ async function credsDone() {
         </div>
         <van-stepper v-model="qty" :min="1" :max="maxQty" integer :input-width="48" :button-size="36" />
       </div>
-      <p v-if="isDirect" class="muted small sheet-note">{{ t('direct.sheetNote') }}</p>
+      <p v-if="isDirect" class="muted small sheet-note">{{ t(isTelegram ? 'direct.telegram.sheetNote' : 'direct.sheetNote') }}</p>
       <template v-if="p.preorder">
         <PreorderBadge class="sheet-manual" :window="p.preorder" />
         <van-checkbox v-model="preorderOk" shape="square" icon-size="18px" class="sheet-note preorder-ack">{{ t('preorder.ack', { range: preorderRange(t, p.preorder) }) }}</van-checkbox>
@@ -409,7 +417,8 @@ async function credsDone() {
     :preset="sessionValue"
     @passed="halfPassed"
   />
-  <DirectSessionSheet v-model:show="showSession" :product-id="p?.id ?? null" :variant-id="variant?.id ?? null" :known="p?.direct_product" :precheck="auth.loggedIn" @confirm="sessionConfirmed" />
+  <TelegramNameSheet v-if="isTelegram" v-model:show="showSession" @confirm="sessionConfirmed" />
+  <DirectSessionSheet v-else v-model:show="showSession" :product-id="p?.id ?? null" :variant-id="variant?.id ?? null" :known="p?.direct_product" :precheck="auth.loggedIn" @confirm="sessionConfirmed" />
   <BuyerInputSheet v-model:show="showInput" :config="p?.buyer_input ?? null" :initial="inputValue" @confirm="inputConfirmed" />
   <CredentialsSheet :show="showCreds" :credentials="creds" @done="credsDone" />
 </template>

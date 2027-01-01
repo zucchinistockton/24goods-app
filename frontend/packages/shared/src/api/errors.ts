@@ -124,6 +124,7 @@ export const API_ERROR_CODES = [
   'session_account_mismatch',
   'session_other_account',
   'session_exists',
+  'session_telegram_name', // ADR-091
   'direct_unavailable',
   'direct_buy_now_only',
   'direct_not_quotable',
@@ -134,6 +135,7 @@ export const API_ERROR_CODES = [
   'preflight_plan_required',
   'preflight_google_unread',
   'preflight_google_profile',
+  'preflight_recipient_refused',
   'retry_unavailable',
   'retry_not_possible',
   'preflight_purchase_not_yet',

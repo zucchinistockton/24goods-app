@@ -53,6 +53,7 @@ from app.modules.admin.products import patch as product_patch
 from app.modules.admin.schemas import ProductPatch, VariantPatch
 from app.modules.admin.service import CSV_MAX_ROWS, _csv_cell
 from app.modules.payments.channels import entry_cfg, provider
+from app.suppliers.direct_credential import TELEGRAM
 
 router = APIRouter(prefix="/admin/procurement/pricing", tags=["admin"])
 
@@ -333,6 +334,8 @@ def _source(offer: SupplierOffer | None, st: dict[str, Any], cost_minor: int | N
         per = cm.rate_for(st, offer.currency)
         usd = Decimal(offer.cost_estimate) / per if per else None
     switch = offer.kind == "direct" and p.get("vendor_switch") is True
+    if direct == TELEGRAM:  # ADR-091: the cost contains every fee; none of ZovoCard's apply
+        return cm.Source("cdk", usd), (None if usd is not None else "supplier_price")
     src = cm.Source(offer.kind, usd, direct if direct in cm.DIRECT_PRODUCTS else None, tier, switch)
     return src, (None if usd is not None else "supplier_price")
 

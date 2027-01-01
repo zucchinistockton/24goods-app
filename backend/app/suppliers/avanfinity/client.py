@@ -1,4 +1,4 @@
-"""Avanfinity API client, SMS part (ADR-090; fields from the provider's OpenAPI file 2026-11-01).
+"""Avanfinity API client: transport and SMS (ADR-090; fields from its OpenAPI file 2026-11-01).
 
 * ``{base}/sms/...`` with JSON, ``X-App-Id`` and ``X-App-Secret``. Failures are
   ``{"error", "errorCode", "requestId"}``; only the machine code is kept.
@@ -79,7 +79,7 @@ class AvanfinityClient:
             await self._http.aclose()
 
     # ------------------------------------------------------------------ transport
-    async def _call(
+    async def call(
         self,
         method: str,
         path: str,
@@ -89,6 +89,7 @@ class AvanfinityClient:
         write: bool = False,
         charges: bool = False,
         idem: str = "",
+        timeout: float | None = None,
     ) -> dict[str, Any]:
         """``data`` of the answer. ``charges``: an unknown result may have cost money."""
         if write and self.cfg.env == "production" and not self.cfg.allow_production_writes:
@@ -104,7 +105,14 @@ class AvanfinityClient:
         unsure = Outcome.AMBIGUOUS if charges else Outcome.RETRYABLE
         try:
             r = await self._http.request(
-                method, f"{self.base}{path}", params=params, json=body, headers=headers
+                method,
+                f"{self.base}{path}",
+                params=params,
+                json=body,
+                headers=headers,
+                timeout=httpx.USE_CLIENT_DEFAULT
+                if timeout is None
+                else httpx.Timeout(timeout, connect=self.cfg.connect_timeout_s),
             )
         except (httpx.ConnectError, httpx.ConnectTimeout) as exc:  # nothing was sent
             raise SmsError("network", outcome=Outcome.RETRYABLE, error_code="network") from exc
@@ -126,17 +134,22 @@ class AvanfinityClient:
         raw = j.get("errorCode") if isinstance(j, dict) else None
         kind = raw if isinstance(raw, str) and _CODE_RE.fullmatch(raw) else None
         code, outcome = _verdict(r.status_code, kind, unsure)
-        what = re.sub(r"/[0-9a-fA-F-]{8,}", "/{id}", path)
+        what = re.sub(r"/([0-9a-fA-F-]{8,}|\d+)", "/{id}", path)
         log.info("avanfinity %s %s -> %s %s", method, what, r.status_code, kind)
         raise SmsError(code, outcome=outcome, status=r.status_code, error_code=code)
 
+    @staticmethod
+    def ext(upstream_id: str) -> str:
+        """An order id, safe to put into a path."""
+        return _ext(upstream_id)
+
     async def _order(self, upstream_id: str) -> dict[str, Any]:
-        return await self._call("GET", f"/sms/orders/{_ext(upstream_id)}")
+        return await self.call("GET", f"/sms/orders/{_ext(upstream_id)}")
 
     # ------------------------------------------------------------------ reads
     async def balance(self) -> Decimal:
         """What can be spent: the provider's ``balance`` leaves out what it holds back."""
-        j = await self._call("GET", "/balance")
+        j = await self.call("GET", "/balance")
         raw = str(j.get("balance") if j.get("balance") is not None else "")
         v = Decimal(0) if re.fullmatch(r"-\d+(\.\d+)?", raw) else money(raw or None)
         if v is None:
@@ -146,7 +159,7 @@ class AvanfinityClient:
     async def offers(
         self, service: str, countries: list[int]
     ) -> dict[int, tuple[Decimal | None, int]]:
-        j = await self._call("GET", "/sms/offers", params={"service": service})
+        j = await self.call("GET", "/sms/offers", params={"service": service})
         if service in (j.get("unavailableServices") or []):  # no price known is not "sold out"
             raise SmsError("no quotes", outcome=Outcome.RETRYABLE, error_code="no_quotes")
         out: dict[int, tuple[Decimal | None, int]] = {}
@@ -172,7 +185,7 @@ class AvanfinityClient:
     async def unused(self, older_than_s: float) -> list[str]:
         """Orders of this API key that could still be given back. ``older_than_s`` leaves out a
         purchase that is still running."""
-        j = await self._call("GET", "/sms/orders", params={"page": "1"})
+        j = await self.call("GET", "/sms/orders", params={"page": "1"})
         rows = j.get("list")
         now = datetime.now(timezone.utc)
         out = []
@@ -188,7 +201,7 @@ class AvanfinityClient:
     async def buy(
         self, *, service: str, country: int, max_price: Decimal, operator: str | None = None
     ) -> Activation:
-        quote = await self._call(
+        quote = await self.call(
             "POST", "/sms/quotes", body={"service": service, "country": country}, write=True
         )
         price, qid = money(quote.get("price")), str(quote.get("id") or "")
@@ -200,7 +213,7 @@ class AvanfinityClient:
         late = lambda: time.monotonic() - started > BUY_WINDOW_S  # noqa: E731
         for n in range(1, BUY_TRIES + 1):
             try:
-                o = await self._call(
+                o = await self.call(
                     "POST",
                     "/sms/orders",
                     body={"quoteId": qid},
@@ -243,7 +256,7 @@ class AvanfinityClient:
         """Ask for the money back. Accepted is enough: the provider checks and refunds by itself."""
         path = f"/sms/orders/{_ext(upstream_id)}/cancel"
         try:
-            j = await self._call("POST", path, write=True)
+            j = await self.call("POST", path, write=True)
         except SmsError as exc:
             if exc.status != 409:
                 raise
@@ -261,7 +274,7 @@ class AvanfinityClient:
             raise SmsError("HAS_CODE", outcome=Outcome.RETRYABLE, error_code="HAS_CODE")
 
     async def finish(self, upstream_id: str) -> None:
-        await self._call("POST", f"/sms/orders/{_ext(upstream_id)}/finish", write=True)
+        await self.call("POST", f"/sms/orders/{_ext(upstream_id)}/finish", write=True)
 
 
 def _verdict(status: int, kind: str | None, unsure: Outcome) -> tuple[str, Outcome]:
@@ -274,7 +287,9 @@ def _verdict(status: int, kind: str | None, unsure: Outcome) -> tuple[str, Outco
         return "NO_ACCESS", Outcome.FATAL
     if status == 429 or kind in ("RATE_LIMITED", "SMS_RATE_LIMITED"):
         return "RATE_LIMITED", Outcome.RETRYABLE
-    if kind == "SMS_OUT_OF_STOCK":
+    # ``SMS_UNAVAILABLE`` (503) answers a quote for a country that is not sold (Japan, 2027-01-01).
+    # It is about this route: read as "supplier down" it also stopped the other countries
+    if kind == "SMS_OUT_OF_STOCK" or (kind == "SMS_UNAVAILABLE" and unsure is Outcome.RETRYABLE):
         return "NO_NUMBERS", Outcome.UNAVAILABLE
     if status == 402 or (kind and "BALANCE" in kind and "INSUFFICIENT" in kind):
         return "NO_BALANCE", Outcome.UNAVAILABLE

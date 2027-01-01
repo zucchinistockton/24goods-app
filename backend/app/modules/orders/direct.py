@@ -129,6 +129,7 @@ PREFLIGHT_BLOCKS = frozenset(
     {
         "session_invalid", "plan_active", "purchase_not_yet", "account_blocked",
         "upgrade_unavailable", "plan_required", "google_profile", "renewal_unpaid",
+        "recipient_refused",
     }
 )  # fmt: skip
 _ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T[0-9:.+Z-]{4,32}$")

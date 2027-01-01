@@ -30,6 +30,7 @@ export function preflightRefusal(
   // issue #243: the plan ran out with auto-renewal on; once that is cancelled a fresh session helps
   if (e.code === 'preflight_renewal_unpaid') return { text: fallback(e), repaste: true }
   if (e.code === 'preflight_upgrade_unavailable') return { text: fallback(e), repaste: true }
+  if (e.code === 'preflight_recipient_refused') return { text: fallback(e), repaste: true }
   const plan = typeof d.current_plan === 'string' && /^[a-z0-9_ -]{1,40}$/i.test(d.current_plan) ? gptPlanName(d.current_plan) : null
   // owner 2026-11-22: name the checked account, its plan and the date it can buy again. A date that
   // has passed helps nobody: the plan is over and something else keeps it (issue #243)

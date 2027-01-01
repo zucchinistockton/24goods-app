@@ -18,14 +18,14 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import and_, or_, select
 
 from app.core.db import tenant_session
 from app.models import SupplierAccount, SupplierOffer, Tenant
 from app.procurement import service
 from app.procurement.context import ProcurementContext
-from app.suppliers.base import SupplierError
-from app.suppliers.direct_credential import CredentialError, validate_credential
+from app.suppliers.base import OfferSpec, SupplierError
+from app.suppliers.direct_credential import TELEGRAM, CredentialError, validate_credential
 from app.suppliers.registry import SupplierConfigError
 
 log = logging.getLogger("app.procurement.preflight")
@@ -36,6 +36,7 @@ BLOCK_REASONS = frozenset(
     {
         "session_invalid", "plan_active", "purchase_not_yet", "account_blocked",
         "upgrade_unavailable", "plan_required", "google_profile", "renewal_unpaid",
+        "recipient_refused",
     }
 )  # fmt: skip
 
@@ -70,8 +71,9 @@ async def _source(
     product_id: uuid.UUID,
     variant_id: uuid.UUID | None,
 ) -> tuple[service.SupplierRef, dict[str, Any]] | None:
-    """The target's primary enabled direct source on an enabled ZovoCard supplier (the source the
-    engine tries first), platform tenant only (a reseller never sells direct)."""
+    """The target's primary enabled direct source on an enabled supplier that can check an account:
+    ZovoCard, or Avanfinity for a Telegram gift (ADR-091). Platform tenant only (a reseller never
+    sells direct)."""
     async with tenant_session(ctx.maker, tenant_id) as db:
         match = (
             SupplierOffer.variant_id == variant_id
@@ -89,7 +91,13 @@ async def _source(
                     SupplierOffer.enabled.is_(True),
                     SupplierOffer.kind == "direct",
                     SupplierAccount.enabled.is_(True),
-                    SupplierAccount.adapter == "zovocard",
+                    or_(
+                        SupplierAccount.adapter == "zovocard",
+                        and_(
+                            SupplierAccount.adapter == "avanfinity",
+                            SupplierOffer.params["product"].astext == TELEGRAM,
+                        ),
+                    ),
                     # a real buyer's session never goes to a sandbox in production (S-L1)
                     *((SupplierAccount.env != "sandbox",) if ctx.settings.env == "prod" else ()),
                 )
@@ -114,20 +122,22 @@ async def _ask_vendor(
     except SupplierConfigError:
         return Outcome("unavailable", "not_configured")
     try:
+        by_offer = getattr(supplier, "offer_check", None)
         fn = getattr(supplier, "account_check", None)
-        if fn is None:
+        if by_offer is not None:  # needs the whole source: the quote names our card
+            ask = by_offer(OfferSpec(kind="direct", params=params), credential)
+        elif fn is not None:
+            ask = fn(
+                str(params.get("product") or ""),
+                str(params.get("plan") or ""),
+                params.get("payment_country"),
+                params.get("payment_currency"),
+                credential,
+            )
+        else:
             return Outcome("unavailable", "not_supported")
         try:
-            res = await asyncio.wait_for(
-                fn(
-                    str(params.get("product") or ""),
-                    str(params.get("plan") or ""),
-                    params.get("payment_country"),
-                    params.get("payment_currency"),
-                    credential,
-                ),
-                ctx.settings.probe_timeout_s,
-            )
+            res = await asyncio.wait_for(ask, ctx.settings.probe_timeout_s)
         except asyncio.TimeoutError:
             return Outcome("unavailable", "timeout")
         except SupplierError as exc:

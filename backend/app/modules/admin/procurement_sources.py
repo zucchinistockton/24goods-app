@@ -29,8 +29,9 @@ from app.modules.admin.suppliers import _dec, _iso, platform_admin
 from app.modules.admin.variants import source_cost_guard
 from app.modules.catalog.regions import is_half_plan, options_of, source_matches_options
 from app.procurement.funding import funding_card_clash
+from app.suppliers.avanfinity.telegram import telegram_spec
 from app.suppliers.base import OfferSpec
-from app.suppliers.direct_credential import DirectProduct
+from app.suppliers.direct_credential import TELEGRAM, DirectProduct
 from app.suppliers.sms import SMS_ADAPTERS
 from app.suppliers.zovocard import direct as dr
 from app.suppliers.zovocard.direct import direct_spec
@@ -58,7 +59,8 @@ class OfferParams(BaseModel):
     plan: str | None = Field(default=None, pattern=r"^[a-z0-9_]{1,40}$")
     # ``cdk``: GPT only (vendor appendix A.5; defaults to gpt). ``direct``: REQUIRED and one of the
     # vendor's closed list (an unknown product is silently turned into a GPT order by the vendor)
-    product: DirectProduct | None = None
+    # (``telegram``: Avanfinity only, ADR-091; every other adapter refuses it)
+    product: DirectProduct | Literal["telegram"] | None = None
     payment_country: str | None = Field(default=None, pattern=r"^[A-Z]{2}$")
     payment_currency: str | None = Field(default=None, pattern=r"^[A-Z]{3}$")  # direct, GPT only
     # direct: the funding card (a card of OUR vendor account) the supplier pays with
@@ -161,6 +163,8 @@ def _card_mode_guard(kind: str, p: OfferParams) -> None:
 
 def _valid_params(kind: str, params: dict[str, Any], adapter: str = "zovocard") -> bool:
     spec = OfferSpec(kind=kind, params=params)  # type: ignore[arg-type]
+    if adapter == "avanfinity" or params.get("product") == TELEGRAM:
+        return adapter == "avanfinity" and telegram_spec(spec) is not None
     # ADR-055 issuer; ADR-057 / 088 / 090 SMS (sms_products, not offers)
     if adapter == "vmcardio" or adapter in SMS_ADAPTERS:
         return False

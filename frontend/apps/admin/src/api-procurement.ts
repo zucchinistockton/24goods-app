@@ -9,6 +9,9 @@ import type { SupplierEnv } from './api-suppliers'
  */
 export const DIRECT_VENDOR_PRODUCTS = ['gpt', 'claude', 'grok', 'gemini'] as const
 export type DirectVendorProduct = (typeof DIRECT_VENDOR_PRODUCTS)[number]
+/** What a direct source may buy: ZovoCard's products, and Telegram Premium at Avanfinity (ADR-091).
+ *  Kept apart: cards, prices and regions of the list above are ZovoCard's only. */
+export const DIRECT_SOURCE_PRODUCTS = [...DIRECT_VENDOR_PRODUCTS, 'telegram'] as const
 
 export type Routing = 'priority' | 'round_robin'
 export type JobAction = 'requery' | 'retry' | 'new_attempt' | 'switch' | 'fulfil' | 'fail' | 'void'

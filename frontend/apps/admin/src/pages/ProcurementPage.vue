@@ -12,7 +12,7 @@ import {
   PLAN_RE,
   createCardsApi,
   createProcurementApi,
-  DIRECT_VENDOR_PRODUCTS,
+  DIRECT_SOURCE_PRODUCTS,
   type CostGroup,
   type CostSummaryRow,
   type JobAction,
@@ -291,6 +291,9 @@ async function check(row: ProcSource) {
 const isCard = computed(() => product.value?.delivery_mode === 'upstream_vcc')
 /** A direct product's sources name the supplier product, the plan and OUR funding card. */
 const isDirect = computed(() => product.value?.delivery_mode === 'upstream_direct')
+/** ADR-091: paid from one fixed card at Avanfinity; country, currency and card switching do not apply */
+const isTelegram = computed(() => isDirect.value && srcDlg.direct_product === 'telegram')
+const fixedCard = computed(() => isTelegram.value || srcDlg.card_mode === 'fixed')
 const CURRENCY_RE = /^[A-Z]{3}$/
 const CARD_ID_RE = /^[1-9]\d{0,11}$/
 const CARD_CODE_RE = /^[A-Za-z0-9_-]{2,32}$/
@@ -349,7 +352,7 @@ async function saveSource() {
   const fundingCard = srcDlg.funding_card.trim()
   const payCurrency = srcDlg.pay_currency.trim().toUpperCase()
   if (isDirect.value) {
-    if (srcDlg.card_mode === 'fixed' && !CARD_ID_RE.test(fundingCard)) e.funding_card = t('procurement.err.fundingCard')
+    if (fixedCard.value && !CARD_ID_RE.test(fundingCard)) e.funding_card = t('procurement.err.fundingCard')
     if (payCurrency && !CURRENCY_RE.test(payCurrency)) e.pay_currency = t('procurement.err.currency')
   }
   if (cost && !COST_RE.test(cost)) e.cost = t('procurement.err.cost')
@@ -358,6 +361,8 @@ async function saveSource() {
   // only the fields that were filled in: the server validates and applies its defaults
   const params: SourceParams = isCard.value
     ? Object.fromEntries(Object.entries(card).filter(([, v]) => v))
+    : isTelegram.value
+      ? { product: 'telegram', plan, card_id: Number(fundingCard) }
     : isDirect.value
       ? {
           product: srcDlg.direct_product,
@@ -839,29 +844,29 @@ onMounted(() => {
           <template v-else>
             <el-form-item v-if="isDirect" :label="t('procurement.src.directProduct')">
               <el-select v-model="srcDlg.direct_product" style="width: 100%">
-                <el-option v-for="p in DIRECT_VENDOR_PRODUCTS" :key="p" :value="p" :label="t(`procurement.src.prod.${p}`)" />
+                <el-option v-for="p in DIRECT_SOURCE_PRODUCTS" :key="p" :value="p" :label="t(`procurement.src.prod.${p}`)" />
               </el-select>
             </el-form-item>
-            <el-form-item v-if="isDirect" :label="t('procurement.src.cardMode')">
+            <el-form-item v-if="isDirect && !isTelegram" :label="t('procurement.src.cardMode')">
               <el-select v-model="srcDlg.card_mode">
                 <el-option value="fixed" :label="t('procurement.src.cardModeFixed')" />
                 <el-option value="auto_existing" :label="t('procurement.src.cardModeAuto')" />
               </el-select>
             </el-form-item>
-            <el-form-item v-if="isDirect && srcDlg.card_mode === 'fixed'" :label="t('procurement.src.fundingCard')" :error="srcErr.funding_card">
+            <el-form-item v-if="isDirect && fixedCard" :label="t('procurement.src.fundingCard')" :error="srcErr.funding_card">
               <el-input v-model="srcDlg.funding_card" maxlength="12" inputmode="numeric" class="mono" autocomplete="off" />
             </el-form-item>
-            <el-form-item v-if="isDirect" :label="t('procurement.src.vendorSwitch')">
+            <el-form-item v-if="isDirect && !isTelegram" :label="t('procurement.src.vendorSwitch')">
               <el-switch v-model="srcDlg.vendor_switch" />
               <div class="muted small form-hint">{{ t('procurement.src.vendorSwitchHint') }}</div>
             </el-form-item>
-            <el-form-item v-if="isDirect" :label="t('procurement.src.payCurrency')" :error="srcErr.pay_currency">
+            <el-form-item v-if="isDirect && !isTelegram" :label="t('procurement.src.payCurrency')" :error="srcErr.pay_currency">
               <el-input v-model="srcDlg.pay_currency" maxlength="3" class="mono" placeholder="USD" />
             </el-form-item>
             <el-form-item :label="t('procurement.src.plan')" :error="srcErr.plan">
-              <el-input v-model="srcDlg.plan" maxlength="48" class="mono" spellcheck="false" placeholder="plus" />
+              <el-input v-model="srcDlg.plan" maxlength="48" class="mono" spellcheck="false" :placeholder="isTelegram ? 'premium_3m' : 'plus'" />
             </el-form-item>
-            <el-form-item :label="t('procurement.src.country')" :error="srcErr.country">
+            <el-form-item v-if="!isTelegram" :label="t('procurement.src.country')" :error="srcErr.country">
               <el-input v-model="srcDlg.country" maxlength="2" class="mono" placeholder="US" />
             </el-form-item>
           </template>
@@ -870,7 +875,7 @@ onMounted(() => {
           </el-form-item>
           <el-form-item :label="t('suppliers.f.priority')"><el-input-number v-model="srcDlg.priority" :min="0" :max="10000" /></el-form-item>
         </div>
-        <div class="muted small">{{ isCard ? t('procurement.src.cardHint') : isDirect ? t('procurement.src.directHint') : t('procurement.src.costHint') }}</div>
+        <div class="muted small">{{ isCard ? t('procurement.src.cardHint') : isTelegram ? t('procurement.src.telegramHint') : isDirect ? t('procurement.src.directHint') : t('procurement.src.costHint') }}</div>
         <el-form-item :label="t('suppliers.f.enabled')" class="gap"><el-switch v-model="srcDlg.enabled" /></el-form-item>
       </el-form>
       <template #footer>

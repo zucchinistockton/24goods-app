@@ -30,8 +30,17 @@ from app.suppliers.gpt_session import MAX_SESSION_BYTES, GptSessionError, parse_
 # copy of the list and forgotten in another (which is how a Gemini order becomes a charged GPT one).
 DirectProduct = Literal["gpt", "claude", "grok", "gemini"]
 DIRECT_PRODUCTS: tuple[str, ...] = get_args(DirectProduct)
+# Not part of that list on purpose: ZovoCard must never be sent this word (it would sell ChatGPT).
+# What the buyer gives is no credential but the public user name that receives the gift (ADR-091)
+TELEGRAM = "telegram"
+SEALED_PRODUCTS: tuple[str, ...] = (*DIRECT_PRODUCTS, TELEGRAM)
 MIN_CREDENTIAL_CHARS = 8
 
+# Telegram's own rule: 4-32 letters, digits and underscores, starting with a letter. ``@name`` and
+# the share link are what people copy
+_TELEGRAM = re.compile(
+    r"^(?:(?:https?://)?(?:t\.me|telegram\.me)/|@)?([A-Za-z][A-Za-z0-9_]{3,31})/?$", re.IGNORECASE
+)
 _CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _CLAUDE = re.compile(r"^sk-ant-[A-Za-z0-9_\-=.%]{16,4096}$")
 _GROK_JWT = re.compile(r"^eyJ[A-Za-z0-9_\-=.]{20,8192}$")
@@ -76,13 +85,18 @@ class DirectCredential:
 
 def validate_credential(product: str, raw: object) -> DirectCredential:
     """Check ``raw`` for ``product``; raises :class:`CredentialError`. Size, charset, shape only."""
-    if product not in DIRECT_PRODUCTS:
+    if product not in SEALED_PRODUCTS:
         raise CredentialError("unsupported_product")
     if not isinstance(raw, str):
         raise CredentialError("invalid_format")
     if len(raw.encode("utf-8", "replace")) > MAX_SESSION_BYTES:
         raise CredentialError("too_large")
     text = raw.strip()
+    if product == TELEGRAM:
+        name = _TELEGRAM.fullmatch(text)
+        if name is None:
+            raise CredentialError("telegram_name")
+        return DirectCredential(TELEGRAM, f"@{name[1]}", name[1])
     if len(text) < MIN_CREDENTIAL_CHARS:
         raise CredentialError("too_short")
     if _CONTROL.search(text):
@@ -186,6 +200,8 @@ def mask_email(value: object) -> str | None:
 __all__ = [
     "DIRECT_PRODUCTS",
     "GOOGLE_COOKIE_NAMES",
+    "SEALED_PRODUCTS",
+    "TELEGRAM",
     "CredentialError",
     "DirectCredential",
     "DirectProduct",

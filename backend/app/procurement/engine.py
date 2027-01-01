@@ -1300,7 +1300,10 @@ BALANCE_BACKOFF = timedelta(seconds=60)
 
 def _balance_gate(ctx: ProcurementContext, offer: OfferRow, now: datetime) -> str | None:
     """Why no NEW purchase may start on this supplier right now (M3, fail closed)."""
-    if offer.breaker_kind == "balance":
+    # ADR-091: a Telegram order is paid from our card at Avanfinity, and its pre-check reads card
+    # and wallet live. The breaker reserves the job's whole cost from the wallet, so a job that had
+    # already loaded the card would block itself
+    if offer.breaker_kind == "balance" and offer.ref.adapter != "avanfinity":
         return "balance_breaker"
     stale = timedelta(seconds=ctx.settings.balance_stale_s)
     if offer.balance_at is None or now - offer.balance_at > stale:

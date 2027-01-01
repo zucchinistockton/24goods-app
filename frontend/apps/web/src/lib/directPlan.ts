@@ -5,7 +5,9 @@ const GOOGLE_PLANS: Record<string, string> = {
 }
 
 /** `gpt/credit250` (the supplier's key) reads as "250 Codex credits"; other plans stay as they are. */
-export function directPlanText(plan: string, credits: (n: string) => string): string {
+export function directPlanText(plan: string, credits: (n: string) => string, telegram?: (n: string) => string): string {
+  const tg = /^telegram\/premium_(\d{1,2})m$/.exec(plan)
+  if (tg?.[1] && telegram) return telegram(tg[1])
   const m = /^gpt\/credit(\d{1,6})$/.exec(plan)
   return m?.[1] ? credits(m[1]) : (GOOGLE_PLANS[plan] ?? plan)
 }

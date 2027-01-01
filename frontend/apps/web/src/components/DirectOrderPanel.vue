@@ -12,6 +12,7 @@ import DirectProgress from './DirectProgress.vue'
 import { directPlanText } from '../lib/directPlan'
 import { createCoalescer } from '../lib/progressUi'
 import DirectSessionSheet from './DirectSessionSheet.vue'
+import TelegramNameSheet from './TelegramNameSheet.vue'
 import { useRealtimeStore } from '../stores/realtime'
 import { showSuccessToast, toastError } from '../ui'
 
@@ -25,6 +26,7 @@ const props = defineProps<{
 const { t, te } = useI18n()
 const info = ref<DirectOrderInfo | null>(null)
 const asking = ref(false)
+const isTelegram = computed(() => !!info.value?.plan?.startsWith('telegram/'))
 const sending = ref(false)
 
 async function load() {
@@ -101,7 +103,7 @@ const stateText = (s: string | null) => (s && te(`direct.state.${s}`) ? t(`direc
       </div>
       <div v-if="info.plan">
         <dt>{{ t('direct.plan') }}</dt>
-        <dd>{{ directPlanText(info.plan, (n) => t('direct.codexCredits', { n })) }}</dd>
+        <dd>{{ directPlanText(info.plan, (n) => t('direct.codexCredits', { n }), (n) => t('direct.telegram.plan', { n })) }}</dd>
       </div>
       <div>
         <dt>{{ t('direct.status') }}</dt>
@@ -128,10 +130,11 @@ const stateText = (s: string | null) => (s && te(`direct.state.${s}`) ? t(`direc
       <van-button type="primary" round block class="again" :loading="sending" data-testid="retry" @click="asking = true">{{ t(profileSteps ? 'direct.retry.buttonDone' : 'direct.retry.button') }}</van-button>
     </template>
     <template v-else-if="canResupply && info.state === 'needs_manual'">
-      <p v-if="!needsSession" class="hint">{{ t('direct.resupplyHint') }}</p>
-      <van-button :plain="!needsSession" type="primary" round block :loading="sending" @click="asking = true">{{ t('direct.resupply') }}</van-button>
+      <p v-if="!needsSession" class="hint">{{ t(isTelegram ? 'direct.telegram.againHint' : 'direct.resupplyHint') }}</p>
+      <van-button :plain="!needsSession" type="primary" round block :loading="sending" @click="asking = true">{{ t(isTelegram ? 'direct.telegram.again' : 'direct.resupply') }}</van-button>
     </template>
-    <DirectSessionSheet v-model:show="asking" :product-id="productId" @confirm="resupply" />
+    <TelegramNameSheet v-if="isTelegram" v-model:show="asking" @confirm="resupply" />
+    <DirectSessionSheet v-else v-model:show="asking" :product-id="productId" @confirm="resupply" />
   </div>
 </template>
 
