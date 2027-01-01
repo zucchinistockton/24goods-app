@@ -39,9 +39,8 @@ from app.core.security import verify_password
 from app.models import SupplierAccount, SupplierWebhookEvent, Tenant, User
 from app.modules.admin.payment_gateways import session_admin
 from app.modules.auth import confirm
-from app.modules.webhooks import SMSPOOL_PATH, SMSPOOL_SECRET
+from app.modules.webhooks import CONSOLE_HOOKS, ConsoleHook
 from app.suppliers.base import clean_detail, supplier_code_problem
-from app.suppliers.smspool import webhook as pool_hook
 
 router = APIRouter(prefix="/admin/suppliers", tags=["admin"])
 
@@ -404,25 +403,25 @@ async def reset_breaker(
     return _view(row)
 
 
-# ------------------------------------------------------------------ SMSPool webhook (ADR-088)
+# ------------------------------------------------------------------ webhooks (ADR-088, ADR-094)
 class WebhookIn(BaseModel):
-    """``secret`` = the signing secret SMSPool shows; null removes it."""
+    """``secret`` = the signing secret the supplier shows; null removes it."""
 
     secret: str | None = Field(default=None, max_length=256, repr=False)
 
 
 async def _webhook_view(
-    db: AsyncSession, res: Resources, tid: uuid.UUID, sid: uuid.UUID
+    db: AsyncSession, res: Resources, tid: uuid.UUID, sid: uuid.UUID, hook: ConsoleHook
 ) -> dict[str, Any]:
     """The address to enter at the supplier and what arrived there; never the secret."""
     seen = (
         await db.execute(
             select(
                 func.max(SupplierWebhookEvent.received_at).filter(
-                    SupplierWebhookEvent.kind == pool_hook.TEST
+                    SupplierWebhookEvent.kind == hook.module.TEST
                 ),
                 func.max(SupplierWebhookEvent.received_at).filter(
-                    SupplierWebhookEvent.kind != pool_hook.TEST
+                    SupplierWebhookEvent.kind != hook.module.TEST
                 ),
                 func.count().filter(
                     SupplierWebhookEvent.received_at
@@ -431,9 +430,9 @@ async def _webhook_view(
             ).where(SupplierWebhookEvent.tenant_id == tid, SupplierWebhookEvent.supplier_id == sid)
         )
     ).one()
-    saved = (await secretbox.status(db, tid))[SMSPOOL_SECRET]
+    saved = (await secretbox.status(db, tid))[hook.secret]
     return {
-        "url": res.settings.public_base_url.rstrip("/") + SMSPOOL_PATH,
+        "url": res.settings.public_base_url.rstrip("/") + hook.path,
         "secret": saved,
         "last_test_at": _iso(seen[0]),
         "last_event_at": _iso(seen[1]),
@@ -441,11 +440,14 @@ async def _webhook_view(
     }
 
 
-async def _smspool(db: AsyncSession, tid: uuid.UUID, supplier_id: uuid.UUID) -> SupplierAccount:
+async def _hooked(
+    db: AsyncSession, tid: uuid.UUID, supplier_id: uuid.UUID
+) -> tuple[SupplierAccount, ConsoleHook]:
     row = await _get(db, tid, supplier_id)
-    if row.adapter != "smspool":
+    hook = CONSOLE_HOOKS.get(row.adapter)
+    if hook is None:
         raise NotFound("This supplier has no webhook to set up here")
-    return row
+    return row, hook
 
 
 @router.get("/{supplier_id}/webhook")
@@ -455,8 +457,8 @@ async def get_webhook(
     db: AsyncSession = Depends(get_db),
     res: Resources = Depends(get_res),
 ) -> dict:
-    row = await _smspool(db, admin.tenant_id, supplier_id)
-    return await _webhook_view(db, res, admin.tenant_id, row.id)
+    row, hook = await _hooked(db, admin.tenant_id, supplier_id)
+    return await _webhook_view(db, res, admin.tenant_id, row.id, hook)
 
 
 @router.put("/{supplier_id}/webhook")
@@ -470,15 +472,15 @@ async def put_webhook(
 ) -> dict:
     """Write-only: the secret is sealed like the other stored secrets and never returned."""
     await enforce(res.redis, "supplier:config", str(admin.id), 30, 3600)
-    row = await _smspool(db, admin.tenant_id, supplier_id)
+    row, hook = await _hooked(db, admin.tenant_id, supplier_id)
     secret = body.secret.strip() if body.secret is not None else None
-    if secret is not None and not pool_hook.SECRET_RE.fullmatch(secret):
+    if secret is not None and not hook.module.SECRET_RE.fullmatch(secret):
         raise Validation("The signing secret starts with whsec_", code="webhook_secret")
     await confirm.require(
         request, db, res, admin, "supplier.webhook",
         [confirm.line("name", row.code), confirm.line("clear", secret is None)],
     )  # fmt: skip
-    await secretbox.set_secret(db, res.settings, admin.tenant_id, SMSPOOL_SECRET, secret, admin.id)
+    await secretbox.set_secret(db, res.settings, admin.tenant_id, hook.secret, secret, admin.id)
     await audit(
         db,
         tenant_id=admin.tenant_id,
@@ -490,4 +492,4 @@ async def put_webhook(
         ip=client_ip(request),
     )
     await db.commit()
-    return await _webhook_view(db, res, admin.tenant_id, supplier_id)
+    return await _webhook_view(db, res, admin.tenant_id, supplier_id, hook)

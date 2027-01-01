@@ -7,8 +7,9 @@ it) -> masked whitelist payload -> ``INSERT ... ON CONFLICT DO NOTHING`` into su
 procurement engine re-queries the supplier first. The API holds only the webhook signing
 secrets, never a supplier API secret. Bad signature: 401 with no detail.
 
-SMSPool (ADR-088) differs in two points: its signing secret is saved in the console (encrypted, like
-the mail password), and the event wakes procurement directly instead of through the outbox.
+SMSPool (ADR-088) and Avanfinity (ADR-094): the signing secret is saved in the console
+(encrypted, like the mail password). An SMSPool event wakes procurement directly instead of through
+the outbox.
 """
 
 from __future__ import annotations
@@ -18,7 +19,8 @@ import logging
 import uuid
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from types import ModuleType
+from typing import Any, NamedTuple
 
 import httpx
 from fastapi import APIRouter, Depends, Request, Response
@@ -34,6 +36,7 @@ from app.core.ratelimit import hit
 from app.core.resources import Resources
 from app.models import Order, Outbox, ProcurementJob, SupplierAccount, SupplierWebhookEvent, Tenant
 from app.modules.realtime.publish import publish, staff_channel
+from app.suppliers.avanfinity import webhook as avan_hook
 from app.suppliers.base import WebhookRejected
 from app.suppliers.smspool import webhook as pool_hook
 from app.suppliers.vmcardio import webhook as vm_hook
@@ -44,8 +47,22 @@ log = logging.getLogger("app.webhooks")
 router = APIRouter(prefix="/webhooks", tags=["webhooks"])
 ZOVOCARD_PATH = "/api/v1/webhooks/zovocard"
 VMCARDIO_PATH = "/api/v1/webhooks/vmcardio"
-SMSPOOL_PATH = "/api/v1/webhooks/smspool"
-SMSPOOL_SECRET = "smspool_webhook_secret"  # noqa: S105 (its name in tenant_secrets)
+
+
+class ConsoleHook(NamedTuple):
+    """A webhook whose signing secret is saved on the Suppliers page."""
+
+    path: str
+    secret: str  # its name in tenant_secrets
+    module: ModuleType  # SECRET_RE, TEST, MAX_BODY, verify_signature, normalise
+
+
+CONSOLE_HOOKS = {
+    "smspool": ConsoleHook("/api/v1/webhooks/smspool", "smspool_webhook_secret", pool_hook),
+    "avanfinity": ConsoleHook(
+        "/api/v1/webhooks/avanfinity", "avanfinity_webhook_secret", avan_hook
+    ),
+}
 PUSH_TIMEOUT_S = 2.0  # SMSPool waits five seconds for our answer
 PER_IP_PER_MIN = 300
 GLOBAL_PER_MIN = 600  # vmcardio: every address together
@@ -355,6 +372,51 @@ async def vmcardio_webhook(
     return JSONResponse(ok)
 
 
+async def _signed(
+    request: Request,
+    db: AsyncSession,
+    res: Resources,
+    adapter: str,
+) -> Response | tuple[uuid.UUID, uuid.UUID, Any]:
+    """SMSPool and Avanfinity: rate limit, size, signature with the secret saved in the console, and
+    the supplier of this shop. An answer, or (tenant, supplier, event)."""
+    hook, secret_name = CONSOLE_HOOKS[adapter].module, CONSOLE_HOOKS[adapter].secret
+    allowed, _ = await hit(
+        res.redis, f"webhook:{adapter}", client_ip(request) or "-", PER_IP_PER_MIN, 60
+    )
+    if allowed:
+        allowed, _ = await hit(res.redis, f"webhook:{adapter}:all", "-", GLOBAL_PER_MIN, 60)
+    if not allowed:
+        return Response(status_code=429)
+    raw = await _read_body(request, hook.MAX_BODY)
+    if raw is None:
+        return Response(status_code=413)
+    tenant = await db.scalar(
+        select(Tenant.id).where(Tenant.id == request.state.tenant_id, Tenant.kind == "platform")
+    )
+    secret = await secretbox.get_secret(db, res.settings, tenant, secret_name) if tenant else None
+    if tenant is None or not secret:
+        log.warning("%s webhook refused: no signing secret saved", adapter)
+        return Response(status_code=503)
+    if not hook.verify_signature(raw, request.headers, secret):
+        log.warning("%s webhook: bad signature", adapter)
+        return Response(status_code=401)
+    try:
+        ev = hook.normalise(json.loads(raw))
+    except (ValueError, UnicodeDecodeError, RecursionError, WebhookRejected):
+        return Response(status_code=400)
+    supplier_id = await db.scalar(
+        select(SupplierAccount.id)
+        .where(SupplierAccount.tenant_id == tenant, SupplierAccount.adapter == adapter)
+        .order_by(SupplierAccount.enabled.desc(), SupplierAccount.env, SupplierAccount.created_at)
+        .limit(1)
+    )
+    if supplier_id is None:
+        log.warning("%s webhook: no such supplier on this tenant", adapter)
+        return Response(status_code=200)
+    return tenant, supplier_id, ev
+
+
 @router.post("/smspool", response_model=None)
 async def smspool_webhook(
     request: Request, db: AsyncSession = Depends(get_db), res: Resources = Depends(get_res)
@@ -366,42 +428,10 @@ async def smspool_webhook(
     Every event is stored once (id, kind, order id at the supplier). After the signature we always
     answer 200: SMSPool switches a webhook off after 100 lost messages, and the poll reads every
     number anyway."""
-    allowed, _ = await hit(
-        res.redis, "webhook:smspool", client_ip(request) or "-", PER_IP_PER_MIN, 60
-    )
-    if allowed:
-        allowed, _ = await hit(res.redis, "webhook:smspool:all", "-", GLOBAL_PER_MIN, 60)
-    if not allowed:
-        return Response(status_code=429)
-    raw = await _read_body(request, pool_hook.MAX_BODY)
-    if raw is None:
-        return Response(status_code=413)
-    tenant = await db.scalar(
-        select(Tenant.id).where(Tenant.id == request.state.tenant_id, Tenant.kind == "platform")
-    )
-    secret = (
-        await secretbox.get_secret(db, res.settings, tenant, SMSPOOL_SECRET) if tenant else None
-    )
-    if tenant is None or not secret:
-        log.warning("smspool webhook refused: no signing secret saved")
-        return Response(status_code=503)
-    if not pool_hook.verify_signature(raw, request.headers, secret):
-        log.warning("smspool webhook: bad signature")
-        return Response(status_code=401)
-    try:
-        ev = pool_hook.normalise(json.loads(raw))
-    except (ValueError, UnicodeDecodeError, RecursionError, WebhookRejected):
-        return Response(status_code=400)
-    del raw
-    supplier_id = await db.scalar(
-        select(SupplierAccount.id)
-        .where(SupplierAccount.tenant_id == tenant, SupplierAccount.adapter == "smspool")
-        .order_by(SupplierAccount.enabled.desc(), SupplierAccount.env, SupplierAccount.created_at)
-        .limit(1)
-    )
-    if supplier_id is None:
-        log.warning("smspool webhook: no smspool supplier on this tenant")
-        return Response(status_code=200)
+    got = await _signed(request, db, res, "smspool")
+    if isinstance(got, Response):
+        return got
+    tenant, supplier_id, ev = got
     payload = {"order_code": ev.order_code, "status": ev.status}
     inserted = await db.scalar(
         pg_insert(SupplierWebhookEvent)
@@ -420,6 +450,45 @@ async def smspool_webhook(
     await db.commit()
     if inserted is not None and ev.order_code:
         await _tell_procurement(res, tenant, supplier_id, ev.order_code)
+    return Response(status_code=200)
+
+
+@router.post("/avanfinity", response_model=None)
+async def avanfinity_webhook(
+    request: Request, db: AsyncSession = Depends(get_db), res: Resources = Depends(get_res)
+) -> Response:
+    """ADR-094: cards, money, deposits and OpenAI orders at Avanfinity. An event is a hint: it is
+    stored once, and one about our cards or an order makes procurement ask Avanfinity again at once.
+    It never delivers, pays or books anything."""
+    got = await _signed(request, db, res, "avanfinity")
+    if isinstance(got, Response):
+        return got
+    tenant, supplier_id, ev = got
+    eid, wakes = uuid.uuid4(), avan_hook.wakes(ev)
+    inserted = await db.scalar(
+        pg_insert(SupplierWebhookEvent)
+        .values(
+            id=eid,
+            tenant_id=tenant,
+            supplier_id=supplier_id,
+            dedup_key=ev.event_id,
+            kind=ev.kind,
+            payload=ev.payload,
+            processed_at=None if wakes else func.now(),
+        )
+        .on_conflict_do_nothing(index_elements=["supplier_id", "dedup_key"])
+        .returning(SupplierWebhookEvent.id)
+    )
+    if inserted is not None and wakes:
+        db.add(
+            Outbox(
+                tenant_id=tenant,
+                topic="supplier.event",
+                key=f"supplier_event:{eid}",
+                payload={"event_id": str(eid), "supplier_id": str(supplier_id)},
+            )
+        )
+    await db.commit()
     return Response(status_code=200)
 
 

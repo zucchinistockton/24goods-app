@@ -8,6 +8,7 @@ import {
   createSuppliersApi,
   SUPPLIER_AMOUNT_RE,
   supplierCodeOk,
+  WEBHOOK_ADAPTERS,
   type AdminSupplier,
   type ProbeReport,
   type SupplierAdapter,
@@ -238,7 +239,7 @@ const permLabel = (k: string) => (['direct', 'cards', 'cdk', 'manual'].includes(
           <template #default="{ row }">
             <el-button link type="primary" :loading="probing === row.id" :disabled="!!probing && probing !== row.id" @click="probe(row as AdminSupplier)">{{ t('suppliers.test') }}</el-button>
             <el-button link type="primary" @click="openDialog(row as AdminSupplier)">{{ t('common.edit') }}</el-button>
-            <el-button v-if="row.adapter === 'smspool'" link type="primary" data-test="open-webhook" @click="openHook(row as AdminSupplier)">{{ t('suppliers.webhook.open') }}</el-button>
+            <el-button v-if="WEBHOOK_ADAPTERS.includes(row.adapter)" link type="primary" data-test="open-webhook" @click="openHook(row as AdminSupplier)">{{ t('suppliers.webhook.open') }}</el-button>
             <el-button v-if="row.breaker_open && row.breaker_kind !== 'balance'" link type="danger" @click="resetBreaker(row as AdminSupplier)">{{ t('suppliers.breaker.resetBtn') }}</el-button>
           </template>
         </el-table-column>

@@ -75,6 +75,7 @@ from app.procurement.notify import notify_progress_changed
 from app.procurement.risk import DECLINE_CODES
 from app.procurement.service import SupplierRef, make_supplier, refresh_balance, refresh_offers
 from app.suppliers import direct_progress as progress
+from app.suppliers.avanfinity import webhook as avan_hook
 from app.suppliers.base import (
     CardOpenState,
     FundingPolicy,
@@ -869,6 +870,22 @@ async def _card_event(db: AsyncSession, ev: SupplierWebhookEvent, now: datetime)
             job.next_poll_at = now
 
 
+async def _avanfinity_event(db: AsyncSession, ev: SupplierWebhookEvent, now: datetime) -> None:
+    """ADR-094: money moved on one of our cards there, or an order moved on. The open direct orders
+    of the supplier (the one named, else all) are asked for again now; the answer decides."""
+    where = [
+        ProcurementJob.tenant_id == ev.tenant_id,
+        ProcurementJob.supplier_id == ev.supplier_id,
+        ProcurementJob.kind == "direct",
+        ProcurementJob.state.in_(ACTIVE),
+    ]
+    if ev.kind.startswith(avan_hook.DIRECT):
+        where.append(ProcurementJob.upstream_ref == str((ev.payload or {}).get("order_id"))[:128])
+    for job in list(await db.scalars(select(ProcurementJob).where(*where).with_for_update())):
+        if not _leased(job, now):
+            job.next_poll_at = now
+
+
 async def handle_event(ctx: ProcurementContext, db: AsyncSession, payload: dict) -> None:
     """A webhook is a hint (spec §6): it updates the last known upstream status and makes a
     matching active job due for an immediate re-query; it never fulfils by itself."""
@@ -905,6 +922,8 @@ async def handle_event(ctx: ProcurementContext, db: AsyncSession, payload: dict)
                 job.upstream_status = clean_detail(dstatus, 32)
             if job.state in ACTIVE and not _leased(job, now):
                 job.next_poll_at = now  # a hint: the re-query below stays the truth
+    elif ev.kind.startswith((*avan_hook.MONEY, avan_hook.DIRECT)):
+        await _avanfinity_event(db, ev, now)
     elif ev.kind.startswith("cdk.") and ref is not None:
         jobs = list(
             await db.scalars(

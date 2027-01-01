@@ -24,6 +24,7 @@ SECRET_NAMES = (
     "telegram_bot_token",
     "cloudflare_saas_token",
     "smspool_webhook_secret",  # ADR-088: set on the supplier page, not in the settings
+    "avanfinity_webhook_secret",  # ADR-094: the same
 )
 
 # Actions Turnstile can protect (review-v5 §5.1)

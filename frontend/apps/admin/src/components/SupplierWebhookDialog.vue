@@ -1,5 +1,5 @@
 <script setup lang="ts">
-/** ADR-088: the SMSPool webhook: the address to enter there, the signing secret, and what arrived. */
+/** ADR-088, ADR-094: a supplier's webhook: the address to enter there, the signing secret, and what arrived. */
 import { ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { copyText, formatDateTime, isApiError } from '@24goods/shared'
@@ -16,6 +16,8 @@ const { t, locale } = useI18n()
 const info = ref<SupplierWebhook | null>(null)
 const secret = ref<SecretField>(secretFromServer())
 const error = ref('')
+/** the texts that differ per supplier */
+const own = (key: string) => t(`suppliers.webhook.${props.supplier?.adapter === 'avanfinity' ? 'avanfinity' : 'smspool'}.${key}`)
 const busy = ref(false)
 
 function show(w: SupplierWebhook) {
@@ -65,10 +67,10 @@ const at = (v: string | null) => (v ? formatDateTime(v, locale.value) : t('suppl
     <div v-loading="busy && !info" class="box" data-test="supplier-webhook">
       <template v-if="info">
         <ol class="steps">
-          <li v-for="n in 4" :key="n">{{ t(`suppliers.webhook.step${n}`) }}</li>
+          <li v-for="n in 4" :key="n">{{ own(`step${n}`) }}</li>
         </ol>
         <el-form label-position="top" @submit.prevent="save">
-          <el-form-item :label="t('suppliers.webhook.url')">
+          <el-form-item :label="own('url')">
             <el-input :model-value="info.url" readonly class="mono" data-test="webhook-url">
               <template #append><el-button @click="copy">{{ t('common.copy') }}</el-button></template>
             </el-input>
@@ -81,10 +83,10 @@ const at = (v: string | null) => (v ? formatDateTime(v, locale.value) : t('suppl
             <el-tag v-if="info.last_test_at" type="success" size="small">{{ at(info.last_test_at) }}</el-tag>
             <span v-else>{{ at(null) }}</span>
           </el-descriptions-item>
-          <el-descriptions-item :label="t('suppliers.webhook.lastEvent')">{{ at(info.last_event_at) }}</el-descriptions-item>
+          <el-descriptions-item :label="own('lastEvent')">{{ at(info.last_event_at) }}</el-descriptions-item>
           <el-descriptions-item :label="t('suppliers.webhook.count')">{{ info.events_24h }}</el-descriptions-item>
         </el-descriptions>
-        <p class="muted small">{{ t('suppliers.webhook.note') }}</p>
+        <p class="muted small">{{ own('note') }}</p>
       </template>
     </div>
     <template #footer>

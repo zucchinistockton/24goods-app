@@ -82,6 +82,8 @@ export interface SupplierWebhook {
   last_event_at: string | null
   events_24h: number
 }
+/** Suppliers whose signing secret is saved here (ADR-088, ADR-094). */
+export const WEBHOOK_ADAPTERS: readonly SupplierAdapter[] = ['smspool', 'avanfinity']
 export const WEBHOOK_SECRET_RE = /^whsec_[0-9A-Za-z_-]{16,200}$/
 
 export const SUPPLIER_AMOUNT_RE = /^[0-9]{1,9}(\.[0-9]{1,2})?$/
