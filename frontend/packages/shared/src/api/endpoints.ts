@@ -58,6 +58,7 @@ import type {
   LedgerRow,
   MarkupKind,
   PayoutAccount,
+  PriceChange,
   PromoPreview,
   ResellerApplyResult,
   ResellerMe,
@@ -308,7 +309,13 @@ export function createBuyerApi(c: ApiClient) {
       list: (q: { page?: number; page_size?: number } = {}) => c.get<Paginated<Order>>('/orders', q),
       get: (id: string) => c.get<Order>(`/orders/${seg(id)}`),
       pay: (id: string, channel: string = DEFAULT_PAY_CHANNEL) =>
-        c.post<{ pay_url: string }>(`/orders/${seg(id)}/pay`, { channel }),
+        c.post<{ pay_url: string }>(`/orders/${seg(id)}/pay`, { channel }, { repeatable: true }),
+      /** ADR-092: put a promo code on an unpaid order, or take it off. */
+      applyPromo: (id: string, code: string, turnstileToken?: string) =>
+        c.post<Order>(`/orders/${seg(id)}/promo`, { code }, {
+          ...(turnstileToken ? { headers: { 'X-Turnstile-Token': turnstileToken } } : {}),
+        }),
+      removePromo: (id: string) => c.delete<Order>(`/orders/${seg(id)}/promo`),
       reveal: (id: string) => c.post<{ secrets: string[]; cards: RevealedCard[] }>(`/orders/${seg(id)}/reveal`),
       /** ADR-089: note what was changed on a delivered account; an empty edit removes the notes. */
       saveEdit: (id: string, card: string, e: AccountEdit) =>
@@ -361,7 +368,7 @@ export function createBuyerApi(c: ApiClient) {
         }),
       get: (no: string) => c.get<CheckoutView>(`/checkouts/${seg(no)}`),
       pay: (no: string, channel: string = DEFAULT_PAY_CHANNEL) =>
-        c.post<{ pay_url: string }>(`/checkouts/${seg(no)}/pay`, { channel }),
+        c.post<{ pay_url: string }>(`/checkouts/${seg(no)}/pay`, { channel }, { repeatable: true }),
       cancel: (no: string, reason?: string) =>
         c.post<CheckoutView>(`/checkouts/${seg(no)}/cancel`, reason ? { reason } : {}),
     },
@@ -461,8 +468,8 @@ export function createAdminApi(c: ApiClient) {
         buyer_id?: string
       }) => c.get<Paginated<AdminOrder>>('/admin/orders', q),
       get: (id: string) => c.get<AdminOrderDetail>(`/admin/orders/${seg(id)}`),
-      changePrice: (id: string, amount: string, reason: string, remove_markup = false, confirm_open_payment = false) =>
-        c.patch<Order>(`/admin/orders/${seg(id)}/price`, { amount, reason, remove_markup, confirm_open_payment }),
+      changePrice: (id: string, b: PriceChange, confirm_open_payment = false) =>
+        c.patch<Order>(`/admin/orders/${seg(id)}/price`, { ...b, confirm_open_payment }),
       deliver: (id: string, text: string, attachment_id?: string) =>
         c.post<Order>(`/admin/orders/${seg(id)}/deliver`, attachment_id ? { text, attachment_id } : { text }),
       cancel: (id: string, reason: string) =>

@@ -21,6 +21,7 @@ import { api } from '../api'
 import type { OrderRowV4 } from '../api-v4'
 import BuyerRiskPanel from './BuyerRiskPanel.vue'
 import OrderStatusTag from './OrderStatusTag.vue'
+import PriceTerms from './PriceTerms.vue'
 import { toastError, toastOk } from '../ui'
 
 const props = defineProps<{ conversation: Conversation; messages: Message[]; withdrawing?: string | null }>()
@@ -36,7 +37,7 @@ async function copyInput() {
   else toastError(new Error('copy'))
 }
 const ordersLoading = ref(false)
-const form = reactive({ title: '', amount: '', qty: 1, note: '', expires: 30, variantId: '', busy: false, error: '' })
+const form = reactive({ title: '', amount: '', qty: 1, note: '', expires: 30, variantId: '', final: true, methods: [] as string[], busy: false, error: '' })
 /** Active variants of the conversation's product; a quote then needs one (server enforces it). */
 const variants = ref<ProductVariant[]>([])
 async function loadVariants() {
@@ -73,6 +74,8 @@ watch(
     form.qty = 1
     form.note = ''
     form.expires = 30
+    form.final = true
+    form.methods = []
     form.error = ''
     void loadOrders()
     void loadVariants()
@@ -114,6 +117,8 @@ async function sendQuote() {
       product_id: props.conversation.product?.product_id,
       ...(variants.value.length ? { variant_id: form.variantId } : {}),
       expires_in_minutes: form.expires,
+      final: form.final,
+      ...(form.methods.length ? { pay_channels: [...form.methods] } : {}),
     })
     toastOk(t('inbox.quoteSent'))
     form.amount = ''
@@ -161,13 +166,14 @@ defineExpose({ reloadOrders: loadOrders })
           </el-select>
         </el-form-item>
         <div class="two">
-          <el-form-item :label="t('inbox.amount')">
+          <el-form-item :label="form.final ? t('priceCalc.target', { c: 'CNY' }) : t('inbox.amount')">
             <el-input v-model="form.amount" inputmode="decimal" placeholder="0.00" />
           </el-form-item>
           <el-form-item :label="t('inbox.qty')">
             <el-input-number v-model="form.qty" :min="1" :max="100" controls-position="right" style="width: 100%" />
           </el-form-item>
         </div>
+        <PriceTerms v-model:final="form.final" v-model:methods="form.methods" :amount="form.amount" currency="CNY" />
         <el-form-item :label="t('inbox.note')">
           <el-input v-model="form.note" type="textarea" :rows="2" maxlength="500" />
         </el-form-item>

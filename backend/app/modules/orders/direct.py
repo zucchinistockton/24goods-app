@@ -95,6 +95,8 @@ async def prepare(
     qty: int,
     session: str | None,
     share: bool = False,
+    buyer: User | None = None,
+    ip: str | None = None,
 ) -> DirectSeal:
     """Everything that can be refused BEFORE an order exists. Raises specific error codes:
     ``direct_qty_one``, ``session_required``, ``direct_unavailable`` (no key configured),
@@ -117,8 +119,42 @@ async def prepare(
     try:
         checked = validate_credential(vendor_product, session)
     except CredentialError as exc:
+        if buyer is not None:
+            await note_unusable(db, buyer, f"product:{product_id}", exc.code, session or "", ip)
         raise Validation("The account session cannot be used", code=f"session_{exc.code}") from None
     return DirectSeal(vendor_product, checked.email_masked, checked.canonical, share=share)
+
+
+def text_shape(text: str) -> dict[str, Any]:
+    """What a refused text looked like, without any part of it: enough to tell a cut-off copy from
+    one that a browser had formatted (issue #257)."""
+    return {
+        "bytes": len(text.encode("utf-8", "replace")),
+        "lines": min(text.count("\n") + 1, 10**6),
+        "starts_with_brace": text.lstrip()[:1] in ("{", "["),
+        "has_token_field": "accessToken" in text,
+        "shortened": "\u2026" in text or "..." in text,
+        "curly_quotes": "\u201c" in text or "\u201d" in text,
+    }
+
+
+async def note_unusable(
+    db: AsyncSession, buyer: User, target: str, code: str, text: str, ip: str | None
+) -> None:
+    """A session refused by the shop's own check, before any vendor saw it. On 2027-01-01 five such
+    refusals of one buyer could not be explained: the reason was told to the buyer only. Commits
+    (the refusal that follows rolls back), so nothing may be pending yet."""
+    await audit(
+        db,
+        tenant_id=buyer.tenant_id,
+        action="order.direct_session_refused",
+        actor_id=buyer.id,
+        actor_role=buyer.role,
+        target=target,
+        detail={"reason": code, **text_shape(text)},  # never the session
+        ip=ip,
+    )
+    await db.commit()
 
 
 PREFLIGHT_LIMIT = (12, 600)  # account pre-checks per buyer per 10 minutes (each is a vendor read)
@@ -328,7 +364,9 @@ async def note_refusal(
     """Tell staff once when one buyer keeps being refused by the account check (issue #210: a
     returning customer tried 14 times in 18 minutes and nobody knew). ``direct_unavailable`` is the
     shop's own fault and stops every buyer, so the first one is enough. Never raises."""
-    if not code.startswith("preflight_") and code != "direct_unavailable":
+    if code == "session_required" or not (
+        code.startswith(("preflight_", "session_")) or code == "direct_unavailable"
+    ):
         return
     try:
         if code == "direct_unavailable":
@@ -665,6 +703,7 @@ async def resupply(
     try:
         checked = validate_credential(vendor_product, session)
     except CredentialError as exc:
+        await note_unusable(db, buyer, f"order:{order.id}", exc.code, session or "", ip)
         raise Validation("The account session cannot be used", code=f"session_{exc.code}") from None
     first_mask = await db.scalar(
         select(ProcurementJob.account_mask)

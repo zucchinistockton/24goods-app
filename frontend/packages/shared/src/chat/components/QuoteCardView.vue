@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { QuoteCardPayload } from '../../types'
 import { formatCountdown, formatMoney } from '../../format'
+import { cryptoChannelLabel } from '../../payChannels'
 import { effectiveQuoteStatus } from '../merge'
 
 const props = defineProps<{ quote: QuoteCardPayload; mode: 'buyer' | 'staff'; busy?: boolean }>()
@@ -26,6 +27,12 @@ onBeforeUnmount(() => timer && clearInterval(timer))
 const status = computed(() => effectiveQuoteStatus(props.quote, now.value))
 const countdown = computed(() => (status.value === 'offered' ? formatCountdown(props.quote.expires_at, now.value) : null))
 const amount = computed(() => formatMoney(props.quote.amount, props.quote.currency, locale.value))
+/** ADR-092: the payment methods staff limited the offer to */
+const methods = computed(() =>
+  (props.quote.pay_channels ?? [])
+    .map((id) => cryptoChannelLabel(id, locale.value) ?? (id === 'zpay_alipay' ? (locale.value.startsWith('zh') ? '支付宝' : 'Alipay') : id))
+    .join(', '),
+)
 </script>
 
 <template>
@@ -40,6 +47,8 @@ const amount = computed(() => formatMoney(props.quote.amount, props.quote.curren
       <span class="gc-price">{{ amount }}</span>
       <span class="gc-muted">{{ t('chat.quote.qty', { n: quote.qty }) }}</span>
     </div>
+    <div v-if="quote.final_price" class="gc-muted" data-testid="quote-final">{{ t('chat.quote.finalPrice') }}</div>
+    <div v-if="methods" class="gc-muted">{{ t('chat.quote.payWith', { methods }) }}</div>
     <p v-if="quote.note" class="gc-quote-note">{{ quote.note }}</p>
     <div v-if="countdown" class="gc-quote-timer" role="timer">{{ t('chat.quote.expiresIn', { time: countdown }) }}</div>
     <div class="gc-card-actions">

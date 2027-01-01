@@ -14,6 +14,8 @@ const props = defineProps<{
   label?: string | null
   /** e.g. "3%" */
   rate?: string | null
+  /** ADR-092: this order pays no payment fee */
+  waived?: boolean
   /** hide the subtotal/fee rows when there is no fee */
   hideWhenFree?: boolean
 }>()
@@ -45,6 +47,10 @@ const money = (v: string) => formatPrice(v, props.currency, locale.value)
     <div v-if="hasFee" class="fl-row">
       <span class="muted">{{ feeLabel }}</span>
       <span>{{ money(fee) }}</span>
+    </div>
+    <div v-else-if="waived" class="fl-row" data-testid="fee-waived">
+      <span class="muted">{{ t('fee.lineNoLabel') }}</span>
+      <span class="disc">{{ t('fee.waived') }}</span>
     </div>
     <div class="fl-row fl-total">
       <span>{{ t('fee.total') }}</span>

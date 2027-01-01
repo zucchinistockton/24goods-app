@@ -49,6 +49,24 @@ if ! db_check=$("${DC[@]}" run --rm --no-deps --entrypoint alembic migrate curre
     "$db_check" >&2
   exit 1
 fi
+# Issue #257: on 2027-01-01 a backup stopped the api seconds after a buyer had pressed "Pay", and the
+# payment never happened. Wait while somebody is paying, but not for ever: a backup that never runs
+# is worse. PAYING_SQL is the same text in scripts/prod.sh (scripts/test_backup_v6.py compares them).
+PAYING_SQL="SELECT count(*) FROM orders o WHERE o.status = 'pending_payment' AND o.expires_at > now()
+  AND (o.created_at > now() - interval '5 minutes' OR EXISTS (SELECT 1 FROM payment_attempts a
+    WHERE a.local_ref IN (o.order_no, (SELECT c.checkout_no FROM checkouts c WHERE c.id = o.checkout_id))
+      AND a.status IN ('preparing', 'ready', 'unknown') AND a.created_at > now() - interval '6 minutes'))"
+PAYING_WAIT=${BACKUP_PAYING_WAIT:-900} # seconds; 0 = do not look
+PAYING_STEP=${BACKUP_PAYING_STEP:-15}
+waited=0
+while ((waited < PAYING_WAIT)); do
+  # an answer that is not a number (an old schema, a database error) must never stop a backup
+  paying=$("${DC[@]}" exec -T postgres psql -U postgres -d goods24 -Atc "$PAYING_SQL" 2>/dev/null) || paying=
+  [[ "$paying" =~ ^[1-9][0-9]*$ ]] || break
+  ((waited)) || echo "a buyer is paying right now ($paying): waiting up to ${PAYING_WAIT}s before the writers stop" >&2
+  sleep "$PAYING_STEP"; waited=$((waited + PAYING_STEP))
+done
+((waited < PAYING_WAIT || PAYING_WAIT == 0)) || echo 'still a payment in progress: going on' >&2
 # Fencing writers gives a consistent PG/media/provider capture. Preserve stopped services.
 mapfile -t ACTIVE < <("${DC[@]}" ps --status running --services)
 for svc in api delivery procurement bepusdt; do

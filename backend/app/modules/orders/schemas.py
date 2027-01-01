@@ -69,6 +69,15 @@ class PriceIn(BaseModel):
     remove_markup: bool = False
     # issue #131: staff saw the "buyer has an open payment" warning and reprice anyway
     confirm_open_payment: bool = False
+    # ADR-092: ``amount`` is all the buyer pays, whichever method is used (no channel fee on top)
+    final: bool = False
+    # ADR-092: only these payment methods; [] = no limit any more, null = leave as it is
+    pay_channels: list[PayChannel] | None = Field(None, max_length=32)
+
+
+class PromoCodeIn(BaseModel):
+    code: str = Field(min_length=1, max_length=40)
+    turnstile_token: str | None = Field(None, max_length=2048)
 
 
 class DeliverIn(BaseModel):

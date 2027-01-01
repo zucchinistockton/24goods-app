@@ -133,7 +133,10 @@ const isSms = computed(() => p.value?.delivery_mode === 'upstream_sms')
 const maxQty = computed(() => (p.value && !isDirect.value && !isSms.value && !needsHalf.value ? maxOrderQty(p.value) : 1))
 const subtotal = computed(() => (p.value ? (multiplyAmount(p.value.price, qty.value) ?? p.value.price) : '0.00'))
 const discountMinor = computed(() => (promo.value && !promo.value.stale ? promo.value.discount_minor : 0))
-const bd = computed(() => feeBreakdown(subtotal.value, discountMinor.value, site.permille, site.feeWhole))
+/** ADR-092: a code that waives the payment fee */
+const noFee = computed(() => !!promo.value && !promo.value.stale && promo.value.fee_free[0] === true)
+const bd = computed(() => feeBreakdown(subtotal.value, discountMinor.value, noFee.value ? 0 : site.permille, site.feeWhole))
+const promoField = ref<InstanceType<typeof PromoField> | null>(null)
 const promoItems = computed(() =>
   p.value ? [{ product_id: p.value.id, qty: qty.value, ...(variant.value ? { variant_id: variant.value.id } : {}) }] : [],
 )
@@ -223,8 +226,9 @@ async function preflightRefused(e: ApiError) {
 }
 
 /** Buy now: the order-information popup (if enabled) comes first, then the order is created. */
-function begin(guest: boolean) {
+async function begin(guest: boolean) {
   if (!canSubmit.value) return
+  if (promoField.value && !(await promoField.value.settle())) return // a typed code was refused: say so first
   if (needsInput.value && inputValue.value === null) {
     pendingGuest = guest
     showInput.value = true
@@ -368,7 +372,7 @@ async function credsDone() {
         <span>{{ t('buy.configFailed') }}</span>
         <van-button size="small" plain round class="retry" @click="resolveConfig">{{ t('buy.retry') }}</van-button>
       </div>
-      <PromoField v-model="promo" :items="promoItems" />
+      <PromoField ref="promoField" v-model="promo" :items="promoItems" />
       <p v-if="promo?.stale" class="muted small">{{ t('promo.stale') }}</p>
       <div class="sheet-fees">
         <FeeLines
@@ -378,6 +382,7 @@ async function credsDone() {
           :currency="p.currency"
           :label="site.channel?.label"
           :rate="site.channel?.fee_rate"
+          :waived="noFee"
         />
         <p v-if="payOnly" class="muted small" role="note">{{ t('pay.onlyThese', { methods: payOnly }) }}</p>
       </div>

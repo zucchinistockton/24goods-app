@@ -10,6 +10,8 @@ import { useSiteStore } from '../stores/site'
 export interface AppliedPromo {
   code: string
   discount_minor: number
+  /** ADR-092: per item (order of `items`), pays no payment fee with this code */
+  fee_free: boolean[]
   /** The items changed after the preview and Turnstile forbids a silent re-check: the server prices it at checkout. */
   stale: boolean
 }
@@ -36,7 +38,7 @@ async function validate(code: string, silent: boolean): Promise<boolean> {
   try {
     const token = silent ? undefined : ts.require()
     const r = await api.promoValidate({ code, items: props.items }, token)
-    applied.value = { code: r.code, discount_minor: r.discount_minor, stale: false }
+    applied.value = { code: r.code, discount_minor: r.discount_minor, fee_free: r.fee_free ?? [], stale: false }
     return true
   } catch (e) {
     const c = isApiError(e) ? e.code : 'promo_invalid'
@@ -60,6 +62,13 @@ async function apply() {
   if (!props.items.length || busy.value) return
   if (await validate(code, false)) open.value = false
 }
+/** Called before ordering: a code that was typed but not applied is applied now. False = it was refused. */
+async function settle(): Promise<boolean> {
+  if (!site.showPromo || !open.value || !input.value.trim() || applied.value) return true
+  await apply()
+  return applied.value !== null
+}
+defineExpose({ settle })
 function clear() {
   applied.value = null
   input.value = ''

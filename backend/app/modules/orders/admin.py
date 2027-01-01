@@ -45,7 +45,7 @@ from app.modules.common.sitedefaults import delivery_deadlines, order_terms
 from app.modules.common.views import iso
 from app.modules.content.site import tenant_settings
 from app.modules.orders import cancel as cancel_svc
-from app.modules.orders import halfcheck
+from app.modules.orders import halfcheck, paychannels
 from app.modules.orders.events import add_event, snapshot
 from app.modules.orders.service import (
     available_stock,
@@ -56,7 +56,14 @@ from app.modules.orders.service import (
     reserve_manual_stock,
     reserved_auto_stock,
 )
-from app.modules.payments.channels import fee_whole, split_amount
+from app.modules.payments.channels import (
+    channel_by_id,
+    fee_whole,
+    intersect,
+    permitted,
+    price_before_fee,
+    split_amount,
+)
 from app.modules.payments.settle import (
     apply_sold,
     lock_checkout,
@@ -152,6 +159,14 @@ async def _sale_counted(db: AsyncSession, order: Order) -> bool:
     ) > 0
 
 
+def _rate_now(shop: dict[str, Any] | None, order: Order, allow: frozenset[str] | None) -> int:
+    """The rate an order carries until the buyer picks a channel: its own, unless it had none (a
+    final price before) or its channel is not allowed any more."""
+    if not order.fee_waived and (order.channel is None or permitted(order.channel, allow)):
+        return order.fee_permille
+    return channel_by_id(shop, order.channel, allow).permille
+
+
 async def change_price(
     db: AsyncSession,
     order_id: uuid.UUID,
@@ -161,7 +176,12 @@ async def change_price(
     ip: str | None,
     remove_markup: bool = False,
     confirm_open_payment: bool = False,
+    final: bool = False,
+    pay_channels: list[str] | None = None,
 ) -> tuple[Order, Message | None]:
+    """Staff set the price of an unpaid order. ``amount`` is the subtotal, the channel fee comes on
+    top; with ``final`` (ADR-092) it is all the buyer pays and no fee is added. ``pay_channels``:
+    ``None`` leaves the order's limit, ``[]`` removes it."""
     try:
         new_minor = parse_amount(amount)
     except MoneyError as exc:
@@ -176,6 +196,14 @@ async def change_price(
         )
     if order.kind != "goods":
         raise InvalidState("This order's price cannot be changed", code="reprice_not_goods")
+    shop = await tenant_settings(db, order.tenant_id)
+    whole = fee_whole(shop)
+    allow = await paychannels.for_products(db, order.tenant_id, [order.product_id])
+    wanted = order.pay_channels if pay_channels is None else pay_channels
+    limit, top_rate = paychannels.narrow(shop, allow, wanted)
+    # what is left of a final price after the highest fee the buyer could have been charged: that
+    # part is compared with the floor and carries the reseller's markup
+    net_minor = price_before_fee(new_minor, top_rate, whole) if final else new_minor
     floor_total = 0
     if order.product_id is not None:
         product = await get_scoped(db, Product, order.product_id, order.tenant_id)
@@ -188,11 +216,10 @@ async def change_price(
                 raise InvalidState("The order's variant no longer exists", code="reprice_not_goods")
             floor_unit = variant.floor_price_minor
         floor_total = floor_unit * order.qty
-        if new_minor < floor_total:
+        if net_minor < floor_total:
             raise Validation("amount is below the floor price", code="reprice_below_floor")
-    # read BEFORE the order is touched: a query autoflushes, and a half-updated row breaks the
-    # amount CHECK (subtotal - discount + fee)
-    whole = fee_whole(await tenant_settings(db, order.tenant_id))
+    # every read stands BEFORE the order is touched: a query autoflushes, and a half-updated row
+    # breaks the amount CHECK (subtotal - discount + fee)
     # issue #131 (production 2026-12-03): repriced 16 s after the QR was issued, the buyer paid
     # the OLD amount 16 s later and the order was held (amount_changed). Staff confirm first.
     now = datetime.now(timezone.utc)
@@ -215,6 +242,8 @@ async def change_price(
     before = snapshot(order)
     old_discount, old_markup = order.discount_minor, order.reseller_markup_minor
     old_subtotal, old_fee = order.subtotal_minor, order.fee_minor
+    old_rate, old_waived, old_limit = order.fee_permille, order.fee_waived, order.pay_channels
+    rate = 0 if final else _rate_now(shop, order, intersect([allow, limit]))
     if order.promo_code_id is not None or old_discount > 0:
         # the staff price replaces the promo: reserved -> released (-used_count)
         await promo_svc.release(db, order_id=order.id, tenant_id=order.tenant_id, expect=True)
@@ -224,13 +253,17 @@ async def change_price(
     # at order time): a staff discount comes out of the markup first, the merchant's base last
     base_total = order.subtotal_minor - old_markup
     order.reseller_markup_minor = (
-        0 if remove_markup else max(0, min(old_markup, new_minor - base_total))
+        0 if remove_markup else max(0, min(old_markup, net_minor - base_total))
     )
     old_minor = order.amount_minor
     # staff set the new SUBTOTAL; the channel fee is recomputed at the rate the order carries
-    fee, total = split_amount(new_minor, order.fee_permille, 0, whole)  # no discount after it
+    fee, total = split_amount(new_minor, rate, 0, whole)  # no discount after it
     order.subtotal_minor = new_minor
     order.fee_minor = fee
+    order.fee_permille = rate
+    order.fee_waived = final
+    order.price_agreed = True  # no promo code on top of a price set by staff
+    order.pay_channels = limit
     order.amount_minor = total
     order.version += 1
     order.channel = None  # previously issued pay URLs no longer match (-> manual_review)
@@ -262,7 +295,12 @@ async def change_price(
             # the exact old parts: "accept the paid amount" restores them (_revert_to_paid_price)
             "old_subtotal_minor": old_subtotal,
             "old_fee_minor": old_fee,
+            "old_fee_permille": old_rate,
+            "old_fee_waived": old_waived,
             "open_payment": open_payment,
+            "final": final,
+            "old_pay_channels": old_limit,
+            "pay_channels": limit,
         },
     )
     msg = await post_system(
@@ -530,7 +568,8 @@ async def _revert_to_paid_price(
         select(AuditLog)
         .where(
             AuditLog.tenant_id == order.tenant_id,
-            AuditLog.action == "order.price_changed",
+            # the buyer's own promo code change (ADR-092) keeps the same parts
+            AuditLog.action.in_(("order.price_changed", "order.promo_changed")),
             AuditLog.target == f"order:{order.id}",
         )
         .order_by(AuditLog.id.desc())
@@ -560,8 +599,17 @@ async def _revert_to_paid_price(
             code="revert_parts_unknown",
         )
     before = snapshot(order)
+    if order.promo_code_id is not None:
+        # paid without the code: the buyer may use it again (this runs before the order changes)
+        await promo_svc.release(
+            db, order_id=order.id, tenant_id=order.tenant_id, expect=True, used=True
+        )
+        order.promo_code_id = None
     order.subtotal_minor = sub
     order.fee_minor = fee
+    order.fee_waived = d.get("old_fee_waived") is True
+    if isinstance(d.get("old_fee_permille"), int):
+        order.fee_permille = d["old_fee_permille"]
     order.discount_minor = 0
     order.reseller_markup_minor = min(markup, sub)
     order.amount_minor = old_total

@@ -24,7 +24,7 @@ const redirect = usePaidRedirect(done, no, router)
 const touch = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
 // Only the shop's own hop link or Alipay's own QR host: never an upstream gateway domain.
 const openUrl = computed(() => touch && view.value?.open_url ? safePayUrl(view.value.open_url, undefined, ['qr.alipay.com']) : null)
-async function load() {
+async function load(silent = false) {
   if (busy.value) return
   busy.value = true
   try {
@@ -32,12 +32,12 @@ async function load() {
     failed.value = false
   } catch (e) {
     failed.value = true
-    toastError(e)
+    if (!silent) toastError(e)
   } finally { busy.value = false }
 }
 onMounted(() => void load())
 const timer = setInterval(() => {
-  if (!document.hidden && !done.value) void load()
+  if (!document.hidden && !done.value) void load(true)
 }, 10000)
 onBeforeUnmount(() => clearInterval(timer))
 </script>
@@ -71,8 +71,8 @@ onBeforeUnmount(() => clearInterval(timer))
           <p v-if="view.expires_at" class="muted">{{ t('epay.expires', { at: new Date(view.expires_at).toLocaleString(locale) }) }}</p>
         </template>
       </template>
-      <p v-if="failed">{{ t('pay.loadFail') }}</p>
-      <van-button v-if="!done" round block :loading="busy" @click="load">{{ t('epay.refresh') }}</van-button>
+      <p v-if="failed" role="alert">{{ t('pay.loadFail') }}</p>
+      <van-button v-if="!done" round block :loading="busy" @click="load()">{{ t('epay.refresh') }}</van-button>
       <van-button round block :plain="!done" :type="done ? 'primary' : 'default'" @click="router.push(paidTarget(no))">{{ t('pay.viewOrder') }}</van-button>
     </section>
   </div>

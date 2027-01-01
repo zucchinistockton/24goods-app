@@ -5,7 +5,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import BigInteger, ForeignKey, Identity, Integer, String, Text
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, created_at, updated_at, uuid_pk
@@ -46,6 +46,12 @@ class Order(Base):
     subtotal_minor: Mapped[int] = mapped_column(BigInteger)
     fee_minor: Mapped[int] = mapped_column(BigInteger, default=0)
     fee_permille: Mapped[int] = mapped_column(Integer, default=0)
+    # ADR-092: no channel fee for this order (a fee-free promo code, or a final price set by staff)
+    fee_waived: Mapped[bool] = mapped_column(default=False, server_default="false")
+    # staff set the price (repriced, or an accepted offer): no promo code on top
+    price_agreed: Mapped[bool] = mapped_column(default=False, server_default="false")
+    # narrows the product's own list (ADR-063); NULL = no limit of its own
+    pay_channels: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
     buyer_input: Mapped[str | None] = mapped_column(Text)
     cancel_reason: Mapped[str | None] = mapped_column(String(200))
     # v5: amount = subtotal - discount + fee; reseller markup is part of subtotal

@@ -534,6 +534,8 @@ export default {
     kind: "类型",
     percent: "百分比",
     fixed: "固定金额",
+    noFee: "免手续费",
+    noFeeHint: "买家无论使用哪种支付方式都不付手续费；商品价格不变，手续费由店铺承担。",
     valuePct: "折扣（%）",
     valueYuan: "减免（元）",
     minSubtotal: "最低消费",

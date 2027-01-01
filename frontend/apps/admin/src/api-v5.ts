@@ -305,8 +305,8 @@ export interface ImportDraft {
 export interface AdminPromo {
   id: string
   code: string
-  kind: 'percent' | 'fixed'
-  /** percent: permille; fixed: minor units */
+  kind: 'percent' | 'fixed' | 'no_fee'
+  /** percent: permille; fixed: minor units; no_fee (ADR-092): always 1 */
   value: number
   currency: string
   min_subtotal_minor: number

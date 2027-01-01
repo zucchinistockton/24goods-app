@@ -127,6 +127,7 @@ export function feeBreakdownLines(
   discountMinor = 0,
   lineDiscounts?: readonly number[],
   whole = false,
+  feeFree: readonly boolean[] = [],
 ): FeeBreakdown {
   const subs = lineSubtotals.map((x) => toMinor(x) ?? 0n)
   const total = BigInt(Math.max(0, Math.floor(discountMinor)))
@@ -143,7 +144,7 @@ export function feeBreakdownLines(
     if (d >= s) d = s > 0n ? s - 1n : 0n
     sub += s
     disc += d
-    fee += lineFee(s - d, pm, whole)
+    if (!feeFree[i]) fee += lineFee(s - d, pm, whole)
   })
   return { subtotal: fromMinor(sub), discount: fromMinor(disc), fee: fromMinor(fee), total: fromMinor(sub - disc + fee) }
 }
@@ -158,6 +159,9 @@ export function promoErrorKey(code: string | null | undefined): string {
     'promo_user_limit',
     'promo_min_subtotal',
     'promo_not_applicable',
+    'promo_on_unpaid_order',
+    'promo_not_for_order',
+    'promo_payment_open',
     'feature_disabled',
     'turnstile_failed',
   ]

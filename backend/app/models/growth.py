@@ -32,7 +32,7 @@ class PromoCode(Base):
     id: Mapped[uuid.UUID] = uuid_pk()
     tenant_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("tenants.id"))
     code: Mapped[str] = mapped_column(String(32))
-    kind: Mapped[str] = mapped_column(String(8))  # percent (permille) | fixed (minor)
+    kind: Mapped[str] = mapped_column(String(8))  # percent (permille) | fixed (minor) | no_fee
     value: Mapped[int] = mapped_column(BigInteger)
     currency: Mapped[str] = mapped_column(String(3), default="CNY")
     min_subtotal_minor: Mapped[int] = mapped_column(BigInteger, default=0)

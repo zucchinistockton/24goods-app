@@ -15,10 +15,13 @@ from app.core.resources import Resources
 from app.core.storefront import Storefront, get_storefront
 from app.models import User
 from app.modules.challenges import service as challenge_service
+from app.modules.common import turnstile_hook
+from app.modules.content.site import tenant_settings
 from app.modules.orders import cancel as cancel_svc
 from app.modules.orders import direct as direct_svc
 from app.modules.orders import edits as edits_svc
 from app.modules.orders import expedite as expedite_svc
+from app.modules.orders import promo as promo_change
 from app.modules.orders import service
 from app.modules.orders import sms as sms_svc
 from app.modules.orders.riskctl import guard_order_create
@@ -29,6 +32,7 @@ from app.modules.orders.schemas import (
     DirectSessionIn,
     InputIn,
     PayIn,
+    PromoCodeIn,
 )
 
 router = APIRouter(prefix="/orders", tags=["orders"])
@@ -183,6 +187,43 @@ async def pay(
     return {
         "pay_url": await challenge_service.pay(request, res, db, user, "order", ref, body, initiate)
     }
+
+
+@router.post("/{ref}/promo")
+async def apply_promo(
+    ref: str,
+    body: PromoCodeIn,
+    request: Request,
+    lang: str = Depends(get_lang),
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+    res: Resources = Depends(get_res),
+) -> dict:
+    """Put a promo code on the buyer's own unpaid order (ADR-092). The same limits as the preview
+    at checkout: codes cannot be guessed faster here."""
+    await enforce(res.redis, "promo:validate", str(user.id), 20, 60)
+    shop = await tenant_settings(db, user.tenant_id)
+    await turnstile_hook.check(request, shop, "promo_validate", body.turnstile_token)
+    order = await service.get_owned(db, ref, user, lock=True)
+    msg = await promo_change.change_code(db, res, order, user, body.code, client_ip(request))
+    await service.broadcast_order(res, db, order, [msg])
+    return await service.one_view(db, order, user.id, lang)
+
+
+@router.delete("/{ref}/promo")
+async def remove_promo(
+    ref: str,
+    request: Request,
+    lang: str = Depends(get_lang),
+    user: User = Depends(current_user),
+    db: AsyncSession = Depends(get_db),
+    res: Resources = Depends(get_res),
+) -> dict:
+    await enforce(res.redis, "order:promo", str(user.id), *ORDER_ACTIONS)
+    order = await service.get_owned(db, ref, user, lock=True)
+    msg = await promo_change.change_code(db, res, order, user, None, client_ip(request))
+    await service.broadcast_order(res, db, order, [msg])
+    return await service.one_view(db, order, user.id, lang)
 
 
 @router.post("/{ref}/reveal", response_model=None)

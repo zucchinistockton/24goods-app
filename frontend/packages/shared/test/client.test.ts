@@ -30,6 +30,30 @@ describe('ApiClient', () => {
     expect((init.headers as Record<string, string>)['X-Requested-With']).toBe('fetch')
   })
 
+  it('waits for a restarting server: reads and repeatable requests only (issue #257)', async () => {
+    const away = vi.fn()
+    const answers = (...codes: number[]) => vi.fn(async () => (codes.length > 1 ? res(codes.shift()!, undefined, '<html>') : res(codes[0]!, { ok: true })))
+    const client = (fetchImpl: () => Promise<Response>) => new ApiClient({ fetchImpl, onAway: away, restartWaitsMs: [1, 1] })
+    const read = answers(502, 504, 200)
+    await expect(client(read).get('/orders/x')).resolves.toEqual({ ok: true })
+    expect(read).toHaveBeenCalledTimes(3)
+    expect(away.mock.calls.map((c) => c[0] as boolean)).toEqual([true, true, false])
+    const pay = answers(502, 200)
+    await client(pay).post('/orders/x/pay', {}, { repeatable: true })
+    expect(pay).toHaveBeenCalledTimes(2)
+    // an order must never be placed twice by itself
+    const order = answers(502, 200)
+    await expect(client(order).post('/orders', {})).rejects.toMatchObject({ status: 502 })
+    expect(order).toHaveBeenCalledTimes(1)
+    // gives up after the waits, and a real answer of the shop is never repeated
+    const gone = vi.fn(async () => res(502, undefined, '<html>'))
+    await expect(client(gone).get('/site')).rejects.toMatchObject({ code: 'server_error' })
+    expect(gone).toHaveBeenCalledTimes(3)
+    const busy = vi.fn(async () => res(503, { error: { code: 'provider_unavailable', message: 'x' } }))
+    await expect(client(busy).get('/site')).rejects.toMatchObject({ code: 'provider_unavailable' })
+    expect(busy).toHaveBeenCalledTimes(1)
+  })
+
   it('maps the contract error envelope to ApiError{code,message,status}', async () => {
     const c = new ApiClient({ fetchImpl: async () => res(409, { error: { code: 'out_of_stock', message: 'Out of stock' } }) })
     const err = await c.post('/orders', {}).catch((e: unknown) => e)

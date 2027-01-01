@@ -68,7 +68,9 @@ const wordXml = (...paragraphs: string[]) =>
   paragraphs.map((p) => `<w:p><w:r><w:t xml:space="preserve">${p}</w:t></w:r></w:p>`).join('') +
   '</w:body></w:document>'
 
-const SESSION = '{"user":{"email":"buyer@example.com"},"account":{"planType":"free"},"sessionToken":"st-x","accessToken":"a.b.c","expires":"2027-02-01T00:00:00.000Z"}'
+/** a made-up token: header, payload and no real signature */
+const UNSIGNED = [{ alg: 'none' }, { exp: 1 }].map((o) => btoa(JSON.stringify(o)).replace(/=+$/, '')).join('.') + '.sig'
+const SESSION = '{"user":{"email":"buyer@example.com"},"account":{"planType":"free"},"sessionToken":"st-x","accessToken":"' + UNSIGNED + '","expires":"2027-02-01T00:00:00.000Z"}'
 
 describe('reading the session out of a file', () => {
   it('takes a .txt and a .json', async () => {

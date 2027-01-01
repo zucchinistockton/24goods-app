@@ -34,6 +34,7 @@ import { marginMinor, minorToYuan, yuanToMinor } from '../lib/money'
 import CloseOrderDialog from './CloseOrderDialog.vue'
 import { buildBuyerTemplate, clockTime, htmlToText } from '../lib/orderText'
 import OrderStatusTag from './OrderStatusTag.vue'
+import PriceTerms from './PriceTerms.vue'
 import SmsOrderInfo from './SmsOrderInfo.vue'
 import DirectJobLive from './DirectJobLive.vue'
 import SupportSessionBox from './SupportSessionBox.vue'
@@ -179,7 +180,7 @@ function applyUpdate(o: Order) {
 
 // ---- change price ----
 const priceDlg = ref(false)
-const price = reactive({ amount: '', reason: '', removeMarkup: false, busy: false, error: '' })
+const price = reactive({ amount: '', reason: '', removeMarkup: false, final: true, methods: [] as string[], busy: false, error: '' })
 const hasMarkup = computed(() => (order.value?.reseller_markup_minor ?? 0) > 0)
 /** Live preview mirroring the server: promo dropped, a discount comes out of the markup first
  * (base = current subtotal − markup), fee rounded up. */
@@ -190,9 +191,7 @@ const preview = computed(() => {
   const oldMarkup = o.reseller_markup_minor ?? 0
   const base = (yuanToMinor(o.subtotal) ?? 0) - oldMarkup
   const markup = price.removeMarkup ? 0 : Math.max(0, Math.min(oldMarkup, sub - base))
-  const permille = Math.round((parseFloat(o.fee_rate ?? '0') || 0) * 10)
-  const fee = Math.ceil((sub * permille) / 1000)
-  return { subtotal: sub, markup, fee, total: sub + fee }
+  return { subtotal: sub, markup }
 })
 const currentBreakdown = computed(() => {
   const o = order.value
@@ -206,8 +205,17 @@ const currentBreakdown = computed(() => {
   }
 })
 const moneyMinor = (m: number) => money(minorToYuan(m))
+/** Switching the mode keeps the meaning of the amount: what the buyer pays, or the price before the fee. */
+watch(
+  () => price.final,
+  (f) => {
+    if (priceDlg.value && !price.reason) price.amount = (f ? order.value?.amount : order.value?.subtotal) ?? price.amount
+  },
+)
 function openPrice() {
-  price.amount = order.value?.subtotal ?? order.value?.amount ?? ''
+  price.final = true
+  price.methods = [...(order.value?.pay_channels ?? [])]
+  price.amount = order.value?.amount ?? ''
   price.removeMarkup = false
   price.reason = ''
   price.error = ''
@@ -220,6 +228,7 @@ async function submitPrice() {
     price.error = t('products.v.priceInvalid')
     return
   }
+  // a final price is compared after the fee is taken off: the server does that
   if (floorTotal.value && compareAmount(price.amount, floorTotal.value) === -1) {
     price.error = t('orders.belowFloor')
     return
@@ -229,17 +238,23 @@ async function submitPrice() {
     return
   }
   price.busy = true
-  const args = [o.id, normalizeAmount(price.amount)!, price.reason.trim(), price.removeMarkup] as const
+  const body = {
+    amount: normalizeAmount(price.amount)!,
+    reason: price.reason.trim(),
+    remove_markup: price.removeMarkup,
+    final: price.final,
+    pay_channels: [...price.methods],
+  }
   try {
     let updated: Order
     try {
-      updated = await api.orders.changePrice(...args)
+      updated = await api.orders.changePrice(o.id, body)
     } catch (e) {
       // ADR-058 (issue #131): the buyer may be paying the current price right now; a payment of
       // the old price would then be held for review. Ask once, then send the confirmation.
       if (!isApiError(e) || e.code !== 'reprice_open_payment') throw e
       if (!(await confirmBox(t('errors.reprice_open_payment'), t('orders.changePrice')))) return
-      updated = await api.orders.changePrice(...args, true)
+      updated = await api.orders.changePrice(o.id, body, true)
     }
     applyUpdate(updated)
     toastOk(t('orders.priceChanged'))
@@ -617,15 +632,23 @@ defineExpose({ reload: () => props.orderId && load(props.orderId) })
       </template>
     </div>
 
-    <el-dialog v-model="priceDlg" :title="t('orders.changePrice')" width="min(440px, 94vw)" append-to-body>
+    <el-dialog v-model="priceDlg" :title="t('orders.changePrice')" width="min(520px, 94vw)" append-to-body destroy-on-close>
       <el-form label-position="top" @submit.prevent="submitPrice">
-        <el-form-item :label="`${t('orders.newAmount')} (${order?.currency})`" :error="price.error">
+        <el-form-item :label="price.final ? t('priceCalc.target', { c: order?.currency ?? 'CNY' }) : `${t('orders.newAmount')} (${order?.currency})`" :error="price.error">
           <el-input v-model="price.amount" inputmode="decimal" />
           <div class="small muted hint">
             <template v-if="floorUnit && floorTotal">{{ t('orders.floor', { floor: money(floorUnit), qty: order?.qty ?? 1, total: money(floorTotal) }) }}</template>
             <template v-else>{{ t('orders.floorUnknown') }}</template>
           </div>
         </el-form-item>
+        <PriceTerms
+          v-model:final="price.final"
+          v-model:methods="price.methods"
+          :amount="price.amount"
+          :currency="order?.currency ?? 'CNY'"
+          :list="order?.subtotal"
+          @use="price.amount = $event"
+        />
         <el-form-item v-if="hasMarkup">
           <el-checkbox v-model="price.removeMarkup">{{ t('orders.reprice.removeMarkup') }}</el-checkbox>
         </el-form-item>
@@ -636,13 +659,7 @@ defineExpose({ reload: () => props.orderId && load(props.orderId) })
           <el-descriptions-item :label="t('orders.reprice.fee')">{{ moneyMinor(currentBreakdown.fee) }}</el-descriptions-item>
           <el-descriptions-item :label="t('orders.reprice.total')"><b>{{ moneyMinor(currentBreakdown.total) }}</b></el-descriptions-item>
         </el-descriptions>
-        <el-descriptions v-if="preview" class="reprice-preview" :title="t('orders.reprice.result')" :column="1" size="small" border>
-          <el-descriptions-item :label="t('orders.reprice.subtotal')">{{ moneyMinor(preview.subtotal) }}</el-descriptions-item>
-          <el-descriptions-item :label="t('orders.reprice.discount')">{{ moneyMinor(0) }}</el-descriptions-item>
-          <el-descriptions-item :label="t('orders.reprice.markup')">{{ moneyMinor(preview.markup) }}</el-descriptions-item>
-          <el-descriptions-item :label="t('orders.reprice.fee')">{{ moneyMinor(preview.fee) }}</el-descriptions-item>
-          <el-descriptions-item :label="t('orders.reprice.total')"><b>{{ moneyMinor(preview.total) }}</b></el-descriptions-item>
-        </el-descriptions>
+        <div v-if="preview && hasMarkup && !price.final" class="small hint">{{ t('orders.reprice.markup') }}: {{ moneyMinor(preview.markup) }}</div>
         <div class="small muted hint">{{ t('orders.reprice.note') }}</div>
         <el-form-item :label="t('orders.reason')" class="reprice-reason">
           <el-input v-model="price.reason" :placeholder="t('orders.reasonPlaceholder')" maxlength="200" show-word-limit />

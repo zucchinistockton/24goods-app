@@ -14,6 +14,8 @@ import { useSiteStore } from '../stores/site'
  * blockchain network appears after USDT is picked. Before that, every enabled network was its own
  * radio button — up to 20 of them — and the slowest part of checkout was reading the list.
  */
+/** `noFee`: this order pays no payment fee, so no rate is shown (ADR-092). */
+const props = defineProps<{ noFee?: boolean }>()
 const { t } = useI18n()
 const site = useSiteStore()
 void site.loadChannels()
@@ -75,7 +77,7 @@ function pickDirect(id: string): void {
           <span v-if="c.id === DEFAULT_PAY_CHANNEL" class="muted small">{{ t('pay.recommendedWhy') }}</span>
         </span>
         <span v-if="c.id === DEFAULT_PAY_CHANNEL" class="tag">{{ t('pay.recommended') }}</span>
-        <span v-if="c.permille > 0" class="fee muted small">{{ t('pay.rate', { rate: c.fee_rate }) }}</span>
+        <span v-if="c.permille > 0 && !props.noFee" class="fee muted small">{{ t('pay.rate', { rate: c.fee_rate }) }}</span>
       </button>
       <button
         v-if="g.crypto.length"
@@ -92,7 +94,7 @@ function pickDirect(id: string): void {
           <span class="lbl">{{ g.cryptoLabel }}</span>
           <span class="muted small">{{ t('pay.networkHint') }}</span>
         </span>
-        <span v-if="cryptoFee" class="fee muted small">{{ t('pay.rate', { rate: cryptoFee }) }}</span>
+        <span v-if="cryptoFee && !props.noFee" class="fee muted small">{{ t('pay.rate', { rate: cryptoFee }) }}</span>
       </button>
     </div>
     <div v-if="open && g.crypto.length > 1" class="pcp-nets" role="radiogroup" :aria-label="t('pay.network')">
@@ -109,7 +111,7 @@ function pickDirect(id: string): void {
       >
         <span class="dot" aria-hidden="true" />
         <span class="txt"><span class="lbl">{{ c.label }}</span></span>
-        <span v-if="c.permille > 0" class="fee muted small">{{ t('pay.rate', { rate: c.fee_rate }) }}</span>
+        <span v-if="c.permille > 0 && !props.noFee" class="fee muted small">{{ t('pay.rate', { rate: c.fee_rate }) }}</span>
       </button>
     </div>
   </div>

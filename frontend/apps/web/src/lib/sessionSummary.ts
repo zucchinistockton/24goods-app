@@ -6,8 +6,12 @@
  * early that the paste is complete and which account it belongs to.
  */
 
+import { isChangedToken, isWholeJwt, looksFormatted, readSession } from './sessionRepair'
+
 export type SessionProblem =
   | 'incomplete'
+  /** copied from a page the browser had formatted; the long texts in it are shortened or changed */
+  | 'formatted'
   | 'access_token_only'
   | 'missing_token'
   | 'expired'
@@ -25,6 +29,8 @@ export interface SessionSummary {
   validUntil: number | null
   /** set when the paste cannot be used; the order cannot continue with it */
   problem: SessionProblem | null
+  /** the session as clean JSON when the pasted text was not: this is what has to be sent */
+  repaired?: string
 }
 
 export function maskEmail(value: unknown): string | null {
@@ -133,28 +139,30 @@ export function summariseSession(raw: string, kind: string | null, now: number =
   const out: SessionSummary = { bytes, account: null, plan: null, validUntil: null, problem: null }
   if (kind === 'gemini') return summariseGemini(text, out)
   if (kind !== 'gpt') return out
-  const start = text.indexOf('{')
-  if (start < 0) {
-    out.problem = text.startsWith('eyJ') ? 'access_token_only' : 'incomplete'
-    return out
-  }
-  let data: Record<string, unknown> | null = null
-  try {
-    data = obj(JSON.parse(text.slice(start, text.lastIndexOf('}') + 1)))
-  } catch {
-    data = null
-  }
+  const { data, repaired, cut } = readSession(text)
   if (!data) {
-    out.problem = 'incomplete' // usually cut off while copying: copy the whole page again
+    if (text.startsWith('eyJ')) out.problem = 'access_token_only'
+    else out.problem = looksFormatted(text) ? 'formatted' : 'incomplete'
     return out
   }
   out.account = maskEmail(str(obj(data.user), 'email'))
   out.plan = str(obj(data.account), 'planType')
-  const access = str(data, 'accessToken')
-  if (!str(data, 'sessionToken') || !access) {
-    out.problem = 'missing_token'
+  if (cut) {
+    out.problem = 'incomplete'
     return out
   }
+  const access = str(data, 'accessToken')
+  const signIn = str(data, 'sessionToken')
+  if ((access && !isWholeJwt(access)) || (signIn && isChangedToken(signIn))) {
+    // the server would call it damaged; the buyer has to copy it another way, not once more
+    out.problem = 'formatted'
+    return out
+  }
+  if (!signIn || !access) {
+    out.problem = repaired && looksFormatted(text) ? 'formatted' : 'missing_token'
+    return out
+  }
+  if (repaired) out.repaired = JSON.stringify(data)
   // owner 2026-11-25: the supplier renews an expired access token from the session token, so only
   // the session's own `expires` decides (the access token's expiry is the fallback when it is absent)
   const sessionEnd = Date.parse(str(data, 'expires') ?? '')

@@ -5,6 +5,7 @@ from datetime import datetime
 from typing import Any
 
 from sqlalchemy import BigInteger, DateTime, ForeignKey, Identity, Integer, String, Text
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.models.base import Base, created_at, updated_at, uuid_pk
@@ -98,6 +99,9 @@ class Quote(Base):
     amount_minor: Mapped[int] = mapped_column(BigInteger)
     currency: Mapped[str] = mapped_column(String(3), default="CNY")
     qty: Mapped[int] = mapped_column(Integer, default=1)
+    # ADR-092: ``amount_minor`` is all the buyer pays (no channel fee on top)
+    final_price: Mapped[bool] = mapped_column(default=False, server_default="false")
+    pay_channels: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
     status: Mapped[str] = mapped_column(String(16), default="offered")
     expires_at: Mapped[datetime]
     version: Mapped[int] = mapped_column(Integer, default=1)

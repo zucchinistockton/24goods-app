@@ -5,6 +5,8 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from app.modules.payments.channel_field import PayChannel
+
 
 class ConversationIn(BaseModel):
     product_id: uuid.UUID | None = None
@@ -39,3 +41,6 @@ class QuoteIn(BaseModel):
     product_id: uuid.UUID | None = None
     variant_id: uuid.UUID | None = None
     expires_in_minutes: int = Field(ge=5, le=1440)
+    # ADR-092: ``amount`` is all the buyer pays; only these payment methods
+    final: bool = False
+    pay_channels: list[PayChannel] | None = Field(None, max_length=32)

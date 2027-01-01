@@ -27,5 +27,5 @@ export async function verifiedPay(client:ApiClient,target:'order'|'checkout',ref
   const idempotency_key=uuid()
   let proof={}
   if(site.security_challenges?.payment_initiation){const ch=await client.post<Challenge>('/security/challenges',{action:'payment_initiation',target,ref,channel});proof=await completeChallenge(ch)}
-  return client.post<{pay_url:string}>(target==='order'?`/orders/${encodeURIComponent(ref)}/pay`:`/checkouts/${encodeURIComponent(ref)}/pay`,{channel,idempotency_key,...proof})
+  return client.post<{pay_url:string}>(target==='order'?`/orders/${encodeURIComponent(ref)}/pay`:`/checkouts/${encodeURIComponent(ref)}/pay`,{channel,idempotency_key,...proof},{repeatable:true}) // one key: a repeat cannot start a second payment
 }

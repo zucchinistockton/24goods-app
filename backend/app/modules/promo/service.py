@@ -8,6 +8,8 @@ MONEY RULES (read by the payment auditor):
 * Every order must keep ``0 <= discount < subtotal`` (DB CHECK). The total is therefore clamped
   to ``sum(subtotal_i - 1)`` over eligible lines, and spread with
   :func:`allocate` (largest remainder, per-line caps, overflow re-spread).
+* no_fee (ADR-092): takes nothing off; the matching orders carry ``fee_waived`` and pay no channel
+  fee. ``min_subtotal_minor``, limits and scope count as for the other kinds.
 * The channel fee is computed afterwards on ``subtotal - discount`` per order
   (``channels.split_amount``).
 * Limits (``usage_limit``, ``per_user_limit``) are checked under ``SELECT ... FOR UPDATE`` of the
@@ -33,7 +35,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit import audit
 from app.core.errors import ApiError, Conflict, NotFound, Validation
 from app.core.money import fmt
-from app.models import Product, PromoCode, PromoRedemption, User
+from app.models import Order, Product, PromoCode, PromoRedemption, User
 
 log = logging.getLogger("app.promo")
 CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{2,31}$")
@@ -72,6 +74,8 @@ class Evaluation:
     discount_minor: int
     eligible_minor: int
     allocation: list[int]  # per input line (0 for ineligible lines)
+    eligible: list[bool]  # per input line: the code covers it
+    no_fee: bool = False  # the eligible lines pay no channel fee
 
 
 def allocate(total: int, weights: list[int], caps: list[int]) -> list[int]:
@@ -103,21 +107,24 @@ def allocate(total: int, weights: list[int], caps: list[int]) -> list[int]:
     return shares
 
 
+def covers(promo: PromoCode, line: PromoLine) -> bool:
+    if not (promo.product_ids or promo.category_slugs):
+        return True
+    return line.product_id in promo.product_ids or line.category in promo.category_slugs
+
+
 def compute(promo: PromoCode, lines: list[PromoLine], currency: str) -> tuple[int, int, list[int]]:
     """``(discount, eligible_subtotal, per-line allocation)`` or raise a :class:`PromoError`."""
     if promo.currency != currency:
         raise PromoError("promo_not_applicable")
-    scoped = bool(promo.product_ids or promo.category_slugs)
-    elig = [
-        i
-        for i, ln in enumerate(lines)
-        if not scoped or ln.product_id in promo.product_ids or ln.category in promo.category_slugs
-    ]
+    elig = [i for i, ln in enumerate(lines) if covers(promo, ln)]
     eligible = sum(lines[i].subtotal_minor for i in elig)
     if eligible <= 0:
         raise PromoError("promo_not_applicable")
     if eligible < promo.min_subtotal_minor:
         raise PromoError("promo_min_subtotal")
+    if promo.kind == "no_fee":
+        return 0, eligible, [0] * len(lines)
     raw = eligible * promo.value // 1000 if promo.kind == "percent" else min(promo.value, eligible)
     if promo.max_discount_minor is not None:
         raw = min(raw, promo.max_discount_minor)
@@ -174,9 +181,27 @@ async def evaluate(
             )
         )
         if int(used or 0) >= promo.per_user_limit:
+            if await _on_unpaid_order(db, promo, user):
+                # it is not used up: the buyer's own unpaid order holds it
+                raise PromoError("promo_on_unpaid_order")
             raise PromoError("promo_user_limit")
     total, eligible, alloc = compute(promo, lines, currency)
-    return Evaluation(promo, total, eligible, alloc)
+    return Evaluation(
+        promo, total, eligible, alloc, [covers(promo, ln) for ln in lines], promo.kind == "no_fee"
+    )
+
+
+async def _on_unpaid_order(db: AsyncSession, promo: PromoCode, user: User) -> bool:
+    return bool(
+        await db.scalar(
+            select(func.count(PromoRedemption.id)).where(
+                PromoRedemption.promo_code_id == promo.id,
+                PromoRedemption.user_id == user.id,
+                PromoRedemption.status == "reserved",
+                PromoRedemption.tenant_id == user.tenant_id,
+            )
+        )
+    )
 
 
 async def lines_for(
@@ -210,6 +235,19 @@ async def lines_for(
     return out
 
 
+def accepts_code(o: Order) -> bool:
+    """An unpaid order at the shop's own price, paid on its own."""
+    return (
+        o.status == "pending_payment"
+        and o.kind == "goods"
+        and o.product_id is not None
+        and o.checkout_id is None
+        and o.reseller_id is None
+        and o.quote_id is None
+        and not o.price_agreed
+    )
+
+
 # ----------------------------------------------------------------------------- lifecycle
 async def reserve(
     db: AsyncSession,
@@ -223,17 +261,19 @@ async def reserve(
     """Create the ``reserved`` redemption and bump ``used_count``. The caller holds the promo
     row lock from :func:`evaluate` and commits order + redemption together."""
     assert (order_id is None) != (checkout_id is None)
-    db.add(
-        PromoRedemption(
-            tenant_id=user.tenant_id,
-            promo_code_id=ev.promo.id,
-            user_id=user.id,
-            order_id=order_id,
-            checkout_id=checkout_id,
-            discount_minor=ev.discount_minor,
-            status="reserved",
+    # an order has one redemption row: a code that replaces another one takes it over (the audit
+    # log keeps what was released)
+    red = await _redemption(db, order_id, checkout_id)
+    if red is None:
+        red = PromoRedemption(
+            tenant_id=user.tenant_id, user_id=user.id, order_id=order_id, checkout_id=checkout_id
         )
-    )
+        db.add(red)
+    elif red.status != "released":
+        raise Conflict("This order already holds a promo code")
+    red.promo_code_id = ev.promo.id
+    red.discount_minor = ev.discount_minor
+    red.status = "reserved"
     await db.execute(
         update(PromoCode)
         .where(PromoCode.id == ev.promo.id, PromoCode.tenant_id == user.tenant_id)
@@ -294,8 +334,10 @@ async def release(
     checkout_id: uuid.UUID | None = None,
     tenant_id: uuid.UUID | None = None,
     expect: bool = False,
+    used: bool = False,
 ) -> bool:
-    """reserved -> released (-used_count) when the payable is cancelled or expires unpaid.
+    """reserved (with ``used`` also used) -> released (-used_count) when the payable is cancelled
+    or expires unpaid.
     Idempotent: only a ``reserved`` row is touched. ``expect`` = the payable carries a promo,
     so a missing / odd redemption row or a counter underflow is logged and audited."""
     red = await _redemption(db, order_id, checkout_id)
@@ -305,7 +347,7 @@ async def release(
                 db, tenant_id, "promo.redemption_missing", _target(order_id, checkout_id)
             )
         return False
-    if red.status != "reserved":
+    if red.status != "reserved" and not (used and red.status == "used"):
         if expect and red.status == "used":
             await _unexpected(
                 db,
@@ -363,6 +405,8 @@ async def mark_used(
         return
     if red.status == "used":
         return
+    if red.status == "released" and not expect:
+        return  # the code was taken off the order before the payment: it is free again
     if red.status == "released":
         await db.execute(
             update(PromoCode)
@@ -404,6 +448,8 @@ def admin_view(p: PromoCode) -> dict[str, Any]:
 
 def describe(p: PromoCode) -> str:
     """Short machine-neutral description for the buyer (the SPA localises around it)."""
+    if p.kind == "no_fee":
+        return "no payment fee"
     if p.kind == "percent":
         v = p.value / 10
         return f"{v:g}% off"
@@ -467,6 +513,8 @@ async def update_promo(
         setattr(p, k, v)
     if p.kind == "percent" and p.value > 1000:
         raise Validation("percent value is per-mille (1..1000)")
+    if p.kind == "no_fee":
+        p.value, p.max_discount_minor = 1, None  # neither means anything for this kind
     if p.starts_at and p.ends_at and p.starts_at >= p.ends_at:
         raise Validation("starts_at must be before ends_at")
     p.updated_at = datetime.now(timezone.utc)

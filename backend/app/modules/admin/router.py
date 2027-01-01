@@ -409,6 +409,8 @@ async def change_price(
         client_ip(request),
         remove_markup=body.remove_markup,
         confirm_open_payment=body.confirm_open_payment,
+        final=body.final,
+        pay_channels=body.pay_channels,
     )
     return await _order_reply(res, db, order, msg)
 

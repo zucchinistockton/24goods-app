@@ -33,6 +33,7 @@ import AfterSalesStatus from '../components/AfterSalesStatus.vue'
 import BuyerInputSheet from '../components/BuyerInputSheet.vue'
 import ContactChannels from '../components/ContactChannels.vue'
 import FeeLines from '../components/FeeLines.vue'
+import OrderPromo from '../components/OrderPromo.vue'
 import PreorderBadge from '../components/PreorderBadge.vue'
 import ManualPromise from '../components/ManualPromise.vue'
 import CheckoutWait from '../components/CheckoutWait.vue'
@@ -491,7 +492,7 @@ function gotCode() {
           <span>{{ t('direct.preflight.upgradeCredit', { plan: order.upgrade.from_plan || '—' }) }}</span>
           <span class="num">−{{ formatMoney(order.upgrade.credit, order.currency, locale) }}</span>
         </p>
-        <PayChannelPicker v-if="order.status === 'pending_payment'" />
+        <PayChannelPicker v-if="order.status === 'pending_payment'" :no-fee="order.fee_waived" />
         <p v-if="unreachable && order.status === 'pending_payment'" class="reach-note" role="alert">
           {{ t('errors.channel_unreachable') }}
         </p>
@@ -504,12 +505,14 @@ function gotCode() {
           :currency="order.currency"
           :label="site.channel?.label"
           :rate="live.rate"
+          :waived="order.fee_waived"
           hide-when-free
         />
         <div v-else class="o-amount">
           <span class="muted">{{ t('order.amount') }}</span>
           <span class="price big">{{ formatPrice(live.amount, order.currency, locale) }}</span>
         </div>
+        <OrderPromo v-if="order.can_use_promo" :order="order" @changed="order = $event" />
         <p v-if="order.status === 'cancelled' && order.cancel_reason" class="muted small reason">
           {{ t('cancel.reason', { reason: order.cancel_reason }) }}
         </p>

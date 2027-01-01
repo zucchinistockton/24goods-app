@@ -25,7 +25,10 @@ from app.modules.chat.schemas import QuoteIn
 from app.modules.common.modes import MAX_UPSTREAM_QTY, UPSTREAM_MODES
 from app.modules.common.vcc import ensure_sellable
 from app.modules.common.views import iso
+from app.modules.content.site import tenant_settings
+from app.modules.orders import paychannels
 from app.modules.orders import service as orders
+from app.modules.payments.channels import fee_whole, price_before_fee
 
 MAX_AUTO_CARD_QTY = 10  # == buy-now qty cap
 
@@ -46,6 +49,11 @@ def canonical(q: Quote) -> bytes:
     ]
     if q.variant_id:  # v1 quotes (no variant) keep their original signature input
         fields.append(str(q.variant_id))
+    if q.final_price or q.pay_channels:  # v3 (ADR-092); older offers keep their signature input
+        fields[0] = "v3"
+        fields += ["final" if q.final_price else "", ",".join(q.pay_channels or [])]
+        if not q.variant_id:
+            fields.append("no-variant")
     return json.dumps(fields, ensure_ascii=False, separators=(",", ":")).encode()
 
 
@@ -68,6 +76,8 @@ def quote_payload(q: Quote, variant_name: str | None = None) -> dict[str, Any]:
         "status": q.status,
         "expires_at": iso(q.expires_at),
         "order_id": str(q.order_id) if q.order_id else None,
+        "final_price": q.final_price,
+        "pay_channels": q.pay_channels,
     }
     if q.variant_id:
         out["variant_id"] = str(q.variant_id)
@@ -91,6 +101,7 @@ async def create_quote(
         raise Validation(f"amount: {exc}") from None
     product: Product | None = None
     variant: ProductVariant | None = None
+    floor = 0
     if body.product_id is None and body.variant_id is not None:
         raise Validation("variant_id needs a product_id")
     if body.product_id is not None:
@@ -111,7 +122,12 @@ async def create_quote(
         # a product with active variants needs one (422 variant_required); foreign -> 404
         variant = await variants_svc.resolve(db, conv.tenant_id, product, body.variant_id)
         floor = variant.floor_price_minor if variant else product.floor_price_minor
-        if amount < floor * body.qty:
+    shop = await tenant_settings(db, conv.tenant_id)
+    allow = await paychannels.for_products(db, conv.tenant_id, [body.product_id])
+    limit, top_rate = paychannels.narrow(shop, allow, body.pay_channels)
+    if product is not None:
+        net = price_before_fee(amount, top_rate, fee_whole(shop)) if body.final else amount
+        if net < floor * body.qty:
             raise Validation("amount is below the product floor price")
     q = Quote(
         id=uuid.uuid4(),
@@ -125,6 +141,8 @@ async def create_quote(
         amount_minor=amount,
         currency=product.currency if product else "CNY",
         qty=body.qty,
+        final_price=body.final,
+        pay_channels=limit,
         status="offered",
         expires_at=(
             datetime.now(timezone.utc) + timedelta(minutes=body.expires_in_minutes)
@@ -157,6 +175,8 @@ async def create_quote(
             "qty": q.qty,
             "expires_at": iso(q.expires_at),
             "variant_id": str(q.variant_id) if q.variant_id else None,
+            "final_price": q.final_price,
+            "pay_channels": q.pay_channels,
         },
     )
     await db.commit()
@@ -271,6 +291,9 @@ async def accept_quote(
         reseller_id=conv.reseller_id,
         reseller_markup_minor=0,
         variant=variant,
+        fee_waived=q.final_price,
+        price_agreed=True,
+        pay_channels=q.pay_channels,
         enforce_cap=False,  # done above, before the product/variant locks
     )
     q.status = "accepted"

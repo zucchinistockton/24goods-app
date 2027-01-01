@@ -111,7 +111,7 @@ const windowText = (p: AdminPromo) =>
         <el-table-column :label="t('v5.promo.code')" width="170"><template #default="{ row }"><span class="mono">{{ row.code }}</span></template></el-table-column>
         <el-table-column :label="t('v5.promo.discount')" width="150">
           <template #default="{ row }">
-            <el-tag size="small" :type="row.kind === 'percent' ? 'warning' : 'success'">{{ promoValueText(row as AdminPromo) }}</el-tag>
+            <el-tag size="small" :type="row.kind === 'percent' ? 'warning' : 'success'">{{ promoValueText(row as AdminPromo, t('v5.promo.noFee')) }}</el-tag>
             <div v-if="row.max_discount_minor != null" class="muted small">{{ t('v5.promo.capShort', { v: minorToYuan(row.max_discount_minor) }) }}</div>
           </template>
         </el-table-column>
@@ -148,16 +148,18 @@ const windowText = (p: AdminPromo) =>
         </el-form-item>
         <div class="grid">
           <el-form-item :label="t('v5.promo.kind')">
-            <el-radio-group v-model="f.kind" @change="f.value = f.kind === 'percent' ? '10' : '5.00'">
+            <el-radio-group v-model="f.kind" @change="f.value = f.kind === 'percent' ? '10' : f.kind === 'fixed' ? '5.00' : ''">
               <el-radio-button value="percent">{{ t('v5.promo.percent') }}</el-radio-button>
               <el-radio-button value="fixed">{{ t('v5.promo.fixed') }}</el-radio-button>
+              <el-radio-button value="no_fee">{{ t('v5.promo.noFee') }}</el-radio-button>
             </el-radio-group>
+            <div v-if="f.kind === 'no_fee'" class="muted small">{{ t('v5.promo.noFeeHint') }}</div>
           </el-form-item>
-          <el-form-item :label="f.kind === 'percent' ? t('v5.promo.valuePct') : t('v5.promo.valueYuan')" :error="errors.value">
+          <el-form-item v-if="f.kind !== 'no_fee'" :label="f.kind === 'percent' ? t('v5.promo.valuePct') : t('v5.promo.valueYuan')" :error="errors.value">
             <el-input v-model="f.value" inputmode="decimal"><template #suffix>{{ f.kind === 'percent' ? '%' : '¥' }}</template></el-input>
           </el-form-item>
           <el-form-item :label="t('v5.promo.minSubtotal')" :error="errors.min"><el-input v-model="f.min_subtotal" inputmode="decimal" placeholder="0"><template #prefix>¥</template></el-input></el-form-item>
-          <el-form-item :label="t('v5.promo.maxDiscount')" :error="errors.max"><el-input v-model="f.max_discount" inputmode="decimal" :placeholder="t('v5.promo.noCap')"><template #prefix>¥</template></el-input></el-form-item>
+          <el-form-item v-if="f.kind !== 'no_fee'" :label="t('v5.promo.maxDiscount')" :error="errors.max"><el-input v-model="f.max_discount" inputmode="decimal" :placeholder="t('v5.promo.noCap')"><template #prefix>¥</template></el-input></el-form-item>
           <el-form-item :label="t('v5.promo.perUser')" :error="errors.limit"><el-input-number v-model="f.per_user_limit" :min="1" :max="1000" /></el-form-item>
           <el-form-item :label="t('v5.promo.usageLimit')">
             <el-input-number v-model="f.usage_limit" :min="1" :max="10000000" :placeholder="t('v5.promo.unlimited')" />

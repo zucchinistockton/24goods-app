@@ -61,6 +61,7 @@ from app.modules.payments.channels import (
     fee_whole,
     intersect,
     is_usdt,
+    rate_for,
     split_amount,
     totals_by_channel,
 )
@@ -218,6 +219,7 @@ async def quote_cart(
     fallback = bool(channel) and cfg.id != channel  # requested channel is off: flagged
     promo: dict[str, Any] | None = None
     alloc = [0] * len(avail)
+    free = [False] * len(avail)  # ADR-092: lines a fee-free code covers
     if promo_code and promo_code.strip():
         try:
             require_feature(ts, "promo_codes")
@@ -235,7 +237,12 @@ async def quote_cart(
                 lock=False,
             )
             alloc = ev.allocation
-            promo = {"code": ev.promo.code, "discount_minor": ev.discount_minor}
+            free = [ev.no_fee and e for e in ev.eligible]
+            promo = {
+                "code": ev.promo.code,
+                "discount_minor": ev.discount_minor,
+                "no_fee": ev.no_fee,
+            }
         except ApiError as exc:
             # anonymous callers learn nothing about which codes exist / their limits
             promo = {
@@ -244,9 +251,9 @@ async def quote_cart(
                 else exc.code
             }
     subtotal = fee = discount = 0
-    for (idx, _p, sub), disc in zip(avail, alloc, strict=True):
+    for (idx, _p, sub), disc, nofee in zip(avail, alloc, free, strict=True):
         # MONEY: fee on the discounted line, exactly as create_checkout will charge it
-        line_fee, _ = split_amount(sub, cfg.permille, disc, cfg.whole)
+        line_fee, _ = split_amount(sub, rate_for(cfg.permille, nofee), disc, cfg.whole)
         subtotal += sub
         discount += disc
         fee += line_fee
@@ -257,7 +264,7 @@ async def quote_cart(
         "discount": fmt(discount),
         "discount_minor": discount,
         "fee": fmt(fee),
-        "fee_rate": fee_rate(cfg.permille),
+        "fee_rate": fee_rate(rate_for(cfg.permille, bool(free) and all(free))),
         "total": fmt(subtotal - discount + fee),
         "channel": cfg.id,
         "channel_fallback": fallback,
@@ -266,7 +273,9 @@ async def quote_cart(
         # per enabled + allowed channel, per-line ceiling (identical to create_checkout)
         "channel_totals": channel_totals_view(
             totals_by_channel(
-                ts, [(sub, d) for (_i, _p, sub), d in zip(avail, alloc, strict=True)], allow
+                ts,
+                [(sub, d, f) for (_i, _p, sub), d, f in zip(avail, alloc, free, strict=True)],
+                allow,
             )
         ),
         "currency": currency,
@@ -321,13 +330,18 @@ async def checkout_views(db: AsyncSession, cos: list[Checkout]) -> list[dict[str
                 "discount": fmt(sum(o.discount_minor for o in os_)),
                 "discount_minor": sum(o.discount_minor for o in os_),
                 "fee": fmt(sum(o.fee_minor for o in os_)),
-                "fee_rate": fee_rate(os_[0].fee_permille) if os_ else "0%",
+                "fee_rate": fee_rate(max((o.fee_permille for o in os_), default=0)),
                 "channel": c.channel,
                 "channel_totals": channel_totals_view(
                     totals_by_channel(
                         ts_cache[c.tenant_id],
-                        [(o.subtotal_minor, o.discount_minor) for o in os_],
-                        intersect(lists.get(o.product_id) for o in os_ if o.product_id),
+                        [(o.subtotal_minor, o.discount_minor, o.fee_waived) for o in os_],
+                        intersect(
+                            [
+                                *(lists.get(o.product_id) for o in os_ if o.product_id),
+                                *(o.pay_channels for o in os_),
+                            ]
+                        ),
                     )
                 )
                 if c.status == "pending_payment" and os_
@@ -460,6 +474,7 @@ async def create_checkout(
     currency = next(iter(products.values())).currency
     ev = None
     discounts = [0] * len(items)
+    free = [False] * len(items)
     if promo_code and promo_code.strip():
         require_feature(ts, "promo_codes")
         if storefront is not None:  # v5: no promo on reseller storefronts
@@ -477,10 +492,11 @@ async def create_checkout(
             lock=True,  # promo row FOR UPDATE until commit
         )
         discounts = ev.allocation  # sums to ev.discount_minor, each < its line subtotal
+        free = [ev.no_fee and e for e in ev.eligible]
     # fee per order on (subtotal - discount); the checkout amount is the sum of the orders
     total = sum(
-        split_amount(sub, cfg.permille, disc, cfg.whole)[1]
-        for sub, disc in zip(subs, discounts, strict=True)
+        split_amount(sub, rate_for(cfg.permille, f), disc, cfg.whole)[1]
+        for sub, disc, f in zip(subs, discounts, free, strict=True)
     )
     ttl = (await tenant_order_limits(db, settings, buyer.tenant_id))[1]
     expires_at = utcnow() + timedelta(minutes=ttl)
@@ -500,8 +516,8 @@ async def create_checkout(
     conv_id = await chat.conversation_id_for_order(db, buyer)
     orders: list[Order] = []
     codes: dict[str, str] = {}
-    for it, value, sub, disc, mk, variant in zip(
-        items, inputs, subs, discounts, markups, chosen, strict=True
+    for it, value, sub, disc, mk, variant, nofee in zip(
+        items, inputs, subs, discounts, markups, chosen, free, strict=True
     ):
         p = products[it.product_id]
         order, _msg = await create_order(
@@ -524,6 +540,7 @@ async def create_checkout(
             source=source,
             buyer_input=value,
             fee_permille=cfg.permille,
+            fee_waived=nofee,
             checkout_id=co.id,
             expires_at=expires_at,
             enforce_cap=False,
@@ -594,8 +611,9 @@ async def recompute_fees(
     before = snap()
     whole = fee_whole(await tenant_settings(db, co.tenant_id))
     for o in orders:
-        fee, total = split_amount(o.subtotal_minor, permille, o.discount_minor, whole)
-        o.fee_minor, o.fee_permille, o.amount_minor = fee, permille, total
+        rate = rate_for(permille, o.fee_waived)
+        fee, total = split_amount(o.subtotal_minor, rate, o.discount_minor, whole)
+        o.fee_minor, o.fee_permille, o.amount_minor = fee, rate, total
         o.version += 1
     co.amount_minor = sum(o.amount_minor for o in orders)
     await audit(
@@ -645,7 +663,7 @@ async def pay_checkout(
         raise Unavailable("Payment channel not configured")
     if not usdt and not await gateways.configured(db, res, user.tenant_id):
         raise Unavailable("Payment channel not configured")
-    allow = await paychannels.for_products(db, co.tenant_id, [o.product_id for o in orders])
+    allow = await paychannels.for_orders(db, co.tenant_id, orders)
     permille = await check_channel(db, co.tenant_id, channel, allow)
     if await db.scalar(
         select(Payment.id).where(
@@ -655,7 +673,7 @@ async def pay_checkout(
         raise InvalidState("A payment was already received for this checkout")
     old_minor = co.amount_minor
     old_by_order = {o.id: o.amount_minor for o in orders}
-    if any(o.fee_permille != permille for o in orders):
+    if any(o.fee_permille != rate_for(permille, o.fee_waived) for o in orders):
         # a pay URL / USDT attempt for the old amount may be out: its notify will no longer match
         # co.amount_minor -> manual review (settle amount-mismatch path)
         await recompute_fees(db, co, orders, permille, user, channel=channel)

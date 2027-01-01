@@ -68,7 +68,7 @@ const timer = setInterval(() => {
 }, 1000)
 const poll = setInterval(() => {
   if (!paid.value && !review.value && !document.hidden) void load(true)
-}, 4000)
+}, 4000) // also after a failed first load: the page recovers by itself
 onBeforeUnmount(() => {
   clearInterval(timer)
   clearInterval(poll)

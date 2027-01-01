@@ -534,6 +534,8 @@ export default {
     kind: "Type",
     percent: "Percent",
     fixed: "Fixed amount",
+    noFee: "Waives the payment fee",
+    noFeeHint: "The buyer pays no payment fee, whichever payment method they use. The price itself stays the same and the shop carries the fee.",
     valuePct: "Discount (%)",
     valueYuan: "Discount (yuan)",
     minSubtotal: "Minimum subtotal",

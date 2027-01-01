@@ -15,7 +15,16 @@ export interface RequestOptions {
   skipAuthHandler?: boolean
   /** Extra request headers (e.g. `X-Turnstile-Token`). Cannot override the built-in ones. */
   headers?: Record<string, string>
+  /** Safe to send again when the server was away (a restart). GET requests always are. */
+  repeatable?: boolean
 }
+
+/**
+ * The web server answers 502/504 while the API restarts (about 30 s, issue #257). A read, or a request
+ * marked `repeatable`, waits and tries again instead of showing an error at once.
+ */
+export const RESTART_WAITS_MS = [1500, 3000, 5000, 7000, 9000, 10000]
+const isAway = (e: unknown): boolean => e instanceof ApiError && (e.status === 502 || e.status === 504)
 
 /** What the server wants confirmed (428 `confirmation_required`, ADR-084). Written by the server. */
 export interface Confirmation {
@@ -51,6 +60,10 @@ export interface ApiClientOptions {
   onRateLimited?: (err: ApiError) => void
   fetchImpl?: typeof fetch
   onError?: (err: ApiError) => void
+  /** The server is away; `true` while a request waits for it, `false` when it answered or gave up. */
+  onAway?: (away: boolean) => void
+  /** Tests only. */
+  restartWaitsMs?: readonly number[]
 }
 
 /** Wraps a toast function into a debounced `onRateLimited` handler (default: once per 3 s). */
@@ -98,7 +111,7 @@ export class ApiClient {
     let failed: ApiError | undefined
     for (;;) {
       try {
-        return await this.send<T>(method, path, o, json, proof)
+        return await this.sendPatiently<T>(method, path, o, json, proof)
       } catch (e) {
         if (!(e instanceof ApiError) || !this.opts.onConfirm) throw e
         const again: boolean = proof !== undefined && CONFIRM_AGAIN.has(e.code)
@@ -113,6 +126,27 @@ export class ApiClient {
         const given = await this.opts.onConfirm(c, failed)
         if (!given) throw new ApiError('confirmation_cancelled', 'Not confirmed', 0)
         proof = `${c.id}.${toB64url(new TextEncoder().encode(JSON.stringify(given)).buffer as ArrayBuffer)}`
+      }
+    }
+  }
+
+  /** `send`, repeated while the server is away (see RESTART_WAITS_MS). */
+  private async sendPatiently<T>(
+    method: HttpMethod, path: string, o: RequestOptions, json?: string, proof?: string,
+  ): Promise<T> {
+    const waits = method === 'GET' || o.repeatable ? (this.opts.restartWaitsMs ?? RESTART_WAITS_MS) : []
+    for (let n = 0; ; n++) {
+      try {
+        const out = await this.send<T>(method, path, o, json, proof)
+        if (n) this.opts.onAway?.(false)
+        return out
+      } catch (e) {
+        if (!isAway(e) || n >= waits.length || o.signal?.aborted) {
+          if (n) this.opts.onAway?.(false)
+          throw e
+        }
+        this.opts.onAway?.(true)
+        await new Promise((r) => setTimeout(r, waits[n]))
       }
     }
   }

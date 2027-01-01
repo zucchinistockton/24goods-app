@@ -196,7 +196,8 @@ async def test_promo_errors_and_per_user_limit(env):
     await make_promo(admin, code="ONCE")  # per_user_limit 1
     await buy(buyer, p, promo_code="ONCE")
     r = await buyer.post(f"{API}/orders", json={"product_id": str(p.id), "promo_code": "ONCE"})
-    assert r.status_code == 422 and r.json()["error"]["code"] == "promo_user_limit"
+    # ADR-092: the buyer's own unpaid order holds it, which is not "used up"
+    assert r.status_code == 422 and r.json()["error"]["code"] == "promo_on_unpaid_order"
     # another user is fine; usage_limit exhausts
     await make_promo(admin, code="LIM1", usage_limit=1)
     b2, _ = await env.login("buyer")
@@ -296,7 +297,7 @@ async def test_checkout_promo_allocation_fee_and_settlement(env):
     assert (
         quote["discount_minor"] == total_disc == sum(ln["discount_minor"] for ln in quote["lines"])
     )
-    assert quote["promo"] == {"code": "CART", "discount_minor": total_disc}
+    assert quote["promo"] == {"code": "CART", "discount_minor": total_disc, "no_fee": False}
     r = await checkout(buyer, items, promo_code="cart")
     assert r.status_code == 200, r.text
     body = r.json()

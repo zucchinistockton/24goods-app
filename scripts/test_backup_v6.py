@@ -43,6 +43,9 @@ case "$*" in
         printf 'FATAL: password authentication failed for user "app_owner"\n'; exit 1
       fi
       printf '0011_operations_renewals (head)\n';;
+  *"status = 'pending_payment'"*)
+      n=$(cat "$FAKE_PAYING" 2>/dev/null || echo 0)
+      if [ "$n" -gt 0 ]; then echo $((n - 1)) > "$FAKE_PAYING"; echo 1; else echo 0; fi;;
   *"pg_dump"*) if [ "$FAIL_DUMP" = 1 ]; then exit 23; fi; printf 'synthetic dump\n';;
   *"-Atc"*) printf '0011_operations_renewals\n';;
   *"images --format json"*) printf '[]\n';;
@@ -59,6 +62,7 @@ esac
             "BACKUP_VAULT_RECIPIENTS": str(self.root / "vault-recipients"),
             "FAKE_LOG": str(self.root / "docker.log"),
             "FAKE_ACTIVE": "api delivery procurement bepusdt",
+            "FAKE_PAYING": str(self.root / "paying"),
         }
 
     def _exe(self, name: str, code: str) -> None:
@@ -74,6 +78,26 @@ esac
             text=True,
             timeout=15,
         )
+
+    def test_waits_while_a_buyer_is_paying_but_not_for_ever(self) -> None:
+        # issue #257: the log shows the question asked until nobody pays, and only then the stop
+        (self.root / "paying").write_text("2")
+        r = self.run_backup(BACKUP_PAYING_STEP="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("a buyer is paying right now", r.stderr)
+        log = (self.root / "docker.log").read_text()
+        self.assertEqual(log.split(" stop -t 45")[0].count("SELECT count(*) FROM orders"), 3)
+        (self.root / "paying").write_text("99")
+        r = self.run_backup(BACKUP_PAYING_WAIT="2", BACKUP_PAYING_STEP="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("going on", r.stderr)
+
+    def test_deploy_and_backup_ask_the_same_question(self) -> None:
+        def sql(path: str) -> str:
+            text = (ROOT / path).read_text()
+            return text.split('PAYING_SQL="', 1)[1].split('"', 1)[0]
+
+        self.assertEqual(sql("deploy/backup.sh"), sql("scripts/prod.sh"))
 
     def test_success_publishes_whole_encrypted_generation_and_resumes(self) -> None:
         r = self.run_backup()

@@ -12,7 +12,7 @@ export function randomCode(len = 8, rnd: (n: number) => Uint8Array = (n) => cryp
 
 export interface PromoForm {
   code: string
-  kind: 'percent' | 'fixed'
+  kind: AdminPromo['kind']
   /** percent as shown (12.5) or yuan text ("5.00") */
   value: string
   min_subtotal: string
@@ -33,7 +33,7 @@ export function formFromPromo(p: AdminPromo): PromoForm {
   return {
     code: p.code,
     kind: p.kind,
-    value: p.kind === 'percent' ? String(permilleToPct(p.value)) : minorToYuan(p.value),
+    value: p.kind === 'no_fee' ? '' : p.kind === 'percent' ? String(permilleToPct(p.value)) : minorToYuan(p.value),
     min_subtotal: p.min_subtotal_minor ? minorToYuan(p.min_subtotal_minor) : '',
     max_discount: p.max_discount_minor != null ? minorToYuan(p.max_discount_minor) : '',
     per_user_limit: p.per_user_limit,
@@ -51,7 +51,9 @@ export function promoToInput(f: PromoForm): { ok: AdminPromoInput } | { err: Pro
   const code = f.code.trim().toUpperCase()
   if (!/^[A-Z0-9_-]{3,32}$/.test(code)) return { err: 'code' }
   let value: number
-  if (f.kind === 'percent') {
+  if (f.kind === 'no_fee') {
+    value = 1 // ADR-092: the kind has no value of its own
+  } else if (f.kind === 'percent') {
     const n = Number(f.value)
     if (!Number.isFinite(n) || n <= 0 || n >= 100) return { err: 'value' }
     value = pctToPermille(n)
@@ -63,8 +65,9 @@ export function promoToInput(f: PromoForm): { ok: AdminPromoInput } | { err: Pro
   }
   const min = f.min_subtotal.trim() ? yuanToMinor(f.min_subtotal) : 0
   if (min === null) return { err: 'min' }
-  const max = f.max_discount.trim() ? yuanToMinor(f.max_discount) : null
-  if (f.max_discount.trim() && (max === null || max <= 0)) return { err: 'max' }
+  const cap = f.kind === 'no_fee' ? '' : f.max_discount.trim()
+  const max = cap ? yuanToMinor(cap) : null
+  if (cap && (max === null || max <= 0)) return { err: 'max' }
   if (!Number.isInteger(f.per_user_limit) || f.per_user_limit < 1) return { err: 'limit' }
   if (f.usage_limit !== null && (!Number.isInteger(f.usage_limit) || f.usage_limit < 1)) return { err: 'limit' }
   return {
@@ -77,7 +80,8 @@ export function promoToInput(f: PromoForm): { ok: AdminPromoInput } | { err: Pro
     },
   }
 }
-/** "10%" / "¥5.00" */
-export function promoValueText(p: Pick<AdminPromo, 'kind' | 'value'>): string {
+/** "10%" / "¥5.00"; `free` is the text for a code that waives the payment fee */
+export function promoValueText(p: Pick<AdminPromo, 'kind' | 'value'>, free: string): string {
+  if (p.kind === 'no_fee') return free
   return p.kind === 'percent' ? `${permilleToPct(p.value)}%` : `¥${minorToYuan(p.value)}`
 }

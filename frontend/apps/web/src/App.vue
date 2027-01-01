@@ -9,6 +9,7 @@ import CsBubble from './components/CsBubble.vue'
 import AnnouncementPrompt from './components/AnnouncementPrompt.vue'
 import { accessBlock, beep, desktopNotify, registerNotifyWorker, safeAssetUrl, titleWithCount, unlockAudioOnFirstGesture } from '@24goods/shared'
 import { AccessBlockedView } from '@24goods/shared/ui'
+import { serverAway } from './api'
 import { useAuthStore } from './stores/auth'
 import { useRealtimeStore } from './stores/realtime'
 import { useConversationsStore } from './stores/conversations'
@@ -149,7 +150,8 @@ watch(
 <template>
   <SecurityChallenge />
   <div class="shell" :class="{ wide }" :style="{ '--dock-w': wide ? 'var(--shell-wide)' : 'var(--shell-w)' }">
-    <div v-if="rt.state === 'polling'" class="rt-banner" role="status">{{ t('common.offlineBanner') }}</div>
+    <div v-if="serverAway" class="rt-banner" role="status">{{ t('pay.serverAway') }}</div>
+    <div v-else-if="rt.state === 'polling'" class="rt-banner" role="status">{{ t('common.offlineBanner') }}</div>
     <StorefrontGate><RouterView v-slot="{ Component }">
       <!-- keep the feed + scroll position when coming back from a product page -->
       <KeepAlive :include="['HomePage', 'SearchPage']" :max="2">

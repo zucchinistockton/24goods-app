@@ -117,7 +117,9 @@ const allSelected = computed({
 const promo = ref<AppliedPromo | null>(null)
 const promoItems = computed(() => cart.payable.map((l) => ({ product_id: l.product_id, qty: l.qty, ...(l.variant_id ? { variant_id: l.variant_id } : {}) })))
 const discountMinor = computed(() => (promo.value && !promo.value.stale ? promo.value.discount_minor : 0))
-const totals = computed(() => cart.totals(site.permille, discountMinor.value, site.feeWhole))
+const feeFree = computed(() => (promo.value && !promo.value.stale ? promo.value.fee_free : []))
+const totals = computed(() => cart.totals(site.permille, discountMinor.value, site.feeWhole, feeFree.value))
+const promoField = ref<InstanceType<typeof PromoField> | null>(null)
 const discountApplied = computed(() => Number(toMinor(totals.value.discount) ?? 0n))
 const currency = computed(() => cart.currency)
 const groups = computed(() =>
@@ -211,6 +213,7 @@ async function checkout() {
   }
   busy.value = true
   try {
+    if (promoField.value && !(await promoField.value.settle())) return // a typed code was refused: say so first
     if (!(await collectMissingInputs())) return
     const wasGuest = !auth.loggedIn
     await account.ensure()
@@ -367,7 +370,7 @@ async function submit() {
         </ul>
       </template>
       <div v-if="!managing && cart.payableCount" class="card summary">
-        <PromoField v-model="promo" :items="promoItems" />
+        <PromoField ref="promoField" v-model="promo" :items="promoItems" />
         <p v-if="promo?.stale" class="muted small stale">{{ t('promo.stale') }}</p>
         <PayChannelPicker />
         <FeeLines
@@ -377,6 +380,7 @@ async function submit() {
           :currency="currency"
           :label="site.channel?.label"
           :rate="site.channel?.fee_rate"
+          :waived="feeFree.length > 0 && feeFree.every(Boolean)"
           hide-when-free
         />
         <van-checkbox v-if="hasPreorder" v-model="preorderOk" shape="square" icon-size="18px" class="preorder-ack">{{ t('preorder.cartAck') }}</van-checkbox>

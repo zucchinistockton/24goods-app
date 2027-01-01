@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { diffMessageKeys, flattenMessages, placeholders, type MessageTree } from '@24goods/shared'
 import en from '../src/i18n/en'
 import zhCN from '../src/i18n/zh-CN'
+import { messages } from '../src/i18n'
 
 const a = en as unknown as MessageTree
 const b = zhCN as unknown as MessageTree
@@ -9,6 +10,13 @@ const b = zhCN as unknown as MessageTree
 describe('admin i18n', () => {
   it('zh-CN has exactly the keys of en', () => {
     expect(diffMessageKeys(a, b)).toEqual({ missing: [], extra: [] })
+  })
+  it('lists stay lists in the merged messages: the built-in quick replies need them', () => {
+    for (const tree of Object.values(messages)) {
+      const list = (tree.replies as MessageTree).starterList
+      expect(Array.isArray(list)).toBe(true)
+      expect((list as unknown as { title: string }[])[0]?.title).toBeTruthy()
+    }
   })
   it('no empty strings, same placeholders', () => {
     const fa = flattenMessages(a)

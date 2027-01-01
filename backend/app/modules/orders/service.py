@@ -77,7 +77,9 @@ from app.modules.payments.channels import (
     channel_cfg,
     entry_cfg,
     fee_whole,
+    intersect,
     is_usdt,
+    rate_for,
     split_amount,
 )
 from app.modules.promo import service as promo_svc
@@ -369,6 +371,9 @@ async def create_order(
     half_check_id: uuid.UUID | None = None,
     half_check_confirm: bool = False,
     preorder_ack: bool | None = None,
+    fee_waived: bool = False,
+    price_agreed: bool = False,
+    pay_channels: list[str] | None = None,
 ) -> tuple[Order, Message | None]:
     """Create a pending order. ``amount_minor`` is the SUBTOTAL (storefront markup included):
     the promo discount is subtracted and the channel fee added here, server-side
@@ -449,10 +454,12 @@ async def create_order(
     shop = await tenant_settings(db, buyer.tenant_id)
     if fee_permille is None:
         # priced with the first channel the product allows (ADR-063); a cart passes its own rate
-        cfg = entry_cfg(shop, await paychannels.for_products(db, buyer.tenant_id, [product_id]))
+        allow = await paychannels.for_products(db, buyer.tenant_id, [product_id])
+        cfg = entry_cfg(shop, intersect([allow, pay_channels]))
         if not cfg.enabled:
             raise Unavailable("Payment channel is not available")
         fee_permille = cfg.permille
+    fee_permille = rate_for(fee_permille, fee_waived)
     # MONEY: amount (gateway charge) = subtotal - discount + fee == DB CHECK ck_orders_amount_split
     fee, total = split_amount(amount_minor, fee_permille, discount_minor, fee_whole(shop))
     if expires_at is None:
@@ -476,6 +483,9 @@ async def create_order(
         subtotal_minor=amount_minor,
         fee_minor=fee,
         fee_permille=fee_permille,
+        fee_waived=fee_waived,
+        price_agreed=price_agreed,
+        pay_channels=pay_channels or None,
         checkout_id=checkout_id,
         buyer_input=buyer_input,
         currency=currency,
@@ -518,6 +528,8 @@ async def create_order(
             "source": source,
             "checkout_id": str(checkout_id) if checkout_id else None,
             "fee_permille": fee_permille,
+            **({"fee_waived": True} if fee_waived else {}),
+            **({"pay_channels": pay_channels} if pay_channels else {}),
             "kind": kind,
             "discount_minor": discount_minor,
             "reseller_id": str(reseller_id) if reseller_id else None,
@@ -600,6 +612,8 @@ async def buy_now(
             qty=qty,
             session=session,
             share=share_session,
+            buyer=buyer,
+            ip=ip,
         )
     # #191: one vendor check per buyer, product and session: the one the shop started when the
     # session was pasted, if it is still fresh
@@ -635,6 +649,8 @@ async def buy_now(
         ],
     )
     existing = await reuse.find(db, redis, reuse_key, buyer, list_unit)
+    if existing is not None and not await reuse.same_code(db, existing, promo_code):
+        existing = None  # its code was changed on the order page since (ADR-092)
     if existing is not None and direct is not None and reuse.stale_check(existing):
         # the account may have changed at the vendor since the first check (logged out, plan
         # bought elsewhere): an older direct order is handed back only after a fresh pre-check,
@@ -759,6 +775,7 @@ async def buy_now(
         buyer_input=value,
         discount_minor=ev.discount_minor if ev else 0,
         promo_code_id=ev.promo.id if ev else None,
+        fee_waived=ev.no_fee if ev else False,
         reseller_id=storefront.id if storefront else None,
         reseller_markup_minor=markup,
         enforce_cap=False,  # done above, before the promo lock
@@ -817,6 +834,8 @@ async def precheck_direct(
         variant_id=ids[1],
         qty=1,
         session=session,
+        buyer=buyer,
+        ip=ip,
     )
     del session
     who = (buyer.tenant_id, buyer.id, buyer.role)
@@ -961,8 +980,8 @@ async def pay_url(
         raise Unavailable("Payment channel not configured")
     if not usdt and not await gateways.configured(db, res, user.tenant_id):
         raise Unavailable("Payment channel not configured")
-    allow = await paychannels.for_products(db, order.tenant_id, [order.product_id])
-    permille = await check_channel(db, order.tenant_id, channel, allow)
+    allow = await paychannels.for_orders(db, order.tenant_id, [order])
+    permille = rate_for(await check_channel(db, order.tenant_id, channel, allow), order.fee_waived)
     if await db.scalar(select(Payment.id).where(Payment.order_id == order.id)):
         raise InvalidState("A payment was already received for this order")
     msg = None

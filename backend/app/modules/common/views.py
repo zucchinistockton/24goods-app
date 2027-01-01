@@ -16,6 +16,7 @@ from app.modules.common.buyerinput import admin_config, public_config
 from app.modules.common.modes import CODE_MODES, STOCKED_MODES
 from app.modules.common.sitedefaults import resolve_after_sales_hours, resolve_after_sales_months
 from app.modules.payments.channels import fee_rate
+from app.modules.promo.service import accepts_code
 
 REVEALABLE = frozenset({"delivered", "completed"})
 
@@ -307,6 +308,15 @@ def order_view(
         ),
         "fee": fmt(o.fee_minor),
         "fee_rate": fee_rate(o.fee_permille),
+        # ADR-092: no channel fee whichever method is used; staff also see what they set
+        "fee_waived": o.fee_waived,
+        # may the buyer still add (or take off) a promo code?
+        "can_use_promo": viewer_is_owner and accepts_code(o),
+        **(
+            {"price_agreed": o.price_agreed, "pay_channels": o.pay_channels}
+            if viewer_is_staff
+            else {}
+        ),
         # server-computed {channel_id: {fee, fee_rate, amount}} for the enabled channels
         # (pending orders only): the client renders these, it never computes money
         "channel_totals": channel_totals if o.status == "pending_payment" else None,

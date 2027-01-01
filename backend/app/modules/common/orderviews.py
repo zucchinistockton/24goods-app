@@ -22,7 +22,7 @@ from app.models import (
 )
 from app.modules.common.views import after_sales_view, order_view
 from app.modules.content.site import tenant_settings
-from app.modules.payments.channels import totals_by_channel
+from app.modules.payments.channels import intersect, totals_by_channel
 
 
 def channel_totals_view(t: dict[str, dict[str, Any]]) -> dict[str, dict[str, str]]:
@@ -86,8 +86,8 @@ async def refund_references(db: AsyncSession, orders: list[Order]) -> dict[uuid.
     }
 
 
-def _allow(p: Product | None) -> list[str] | None:
-    return p.pay_channels if p is not None else None
+def _allow(o: Order, p: Product | None) -> frozenset[str] | None:
+    return intersect([p.pay_channels if p is not None else None, o.pay_channels])
 
 
 async def order_views(
@@ -168,8 +168,8 @@ async def order_views(
             channel_totals=channel_totals_view(
                 totals_by_channel(
                     ts_by_tenant[o.tenant_id],
-                    [(o.subtotal_minor, o.discount_minor)],
-                    _allow(products.get(o.product_id) if o.product_id else None),
+                    [(o.subtotal_minor, o.discount_minor, o.fee_waived)],
+                    _allow(o, products.get(o.product_id) if o.product_id else None),
                 )
             )
             if o.status == "pending_payment"

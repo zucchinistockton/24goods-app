@@ -33,7 +33,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings
-from app.models import Order, User
+from app.models import Order, PromoCode, User
 
 log = logging.getLogger("app.orders")
 
@@ -102,6 +102,22 @@ async def find(
     if left is None or left < MIN_LEFT:
         return None
     return order
+
+
+async def same_code(db: AsyncSession, order: Order, asked: str | None) -> bool:
+    """The order still holds the promo code this buy-now asks for. A buy-now without a code may get
+    an order that has one: the buyer added it there and pays less."""
+    code = (asked or "").strip().upper()
+    if not code:
+        return True
+    if order.promo_code_id is None:
+        return False
+    held = await db.scalar(
+        select(PromoCode.code).where(
+            PromoCode.id == order.promo_code_id, PromoCode.tenant_id == order.tenant_id
+        )
+    )
+    return held == code
 
 
 def stale_check(order: Order) -> bool:

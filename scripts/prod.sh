@@ -274,6 +274,24 @@ EOF
 }
 
 # ------------------------------------------------------------------ deploy
+# Issue #257: the restart of a deploy (about 30 s) must not hit a buyer who is paying. Waits while there
+# is a fresh unpaid order or payment, at most PROD_PAYING_WAIT seconds (default 900, 0 = do not look).
+# PAYING_SQL is the same text in deploy/backup.sh (scripts/test_backup_v6.py compares them).
+PAYING_SQL="SELECT count(*) FROM orders o WHERE o.status = 'pending_payment' AND o.expires_at > now()
+  AND (o.created_at > now() - interval '5 minutes' OR EXISTS (SELECT 1 FROM payment_attempts a
+    WHERE a.local_ref IN (o.order_no, (SELECT c.checkout_no FROM checkouts c WHERE c.id = o.checkout_id))
+      AND a.status IN ('preparing', 'ready', 'unknown') AND a.created_at > now() - interval '6 minutes'))"
+wait_for_buyers() {
+  local limit="${PROD_PAYING_WAIT:-900}" waited=0 n
+  while ((waited < limit)); do
+    n=$(rsh "$DC exec -T postgres psql -U postgres -d goods24 -At" <<<"$PAYING_SQL;" 2>/dev/null) || n=""
+    [[ "$n" =~ ^[1-9][0-9]*$ ]] || return 0
+    ((waited)) || c_warn "a buyer is paying right now ($n): waiting up to ${limit}s before the restart"
+    sleep 15; waited=$((waited + 15))
+  done
+  ((limit == 0)) || c_warn "still a payment in progress after ${limit}s: going on"
+}
+
 cmd_deploy() {
   local tag="${1:-${PROD_IMAGE_TAG:-main}}" api_dig api_rev web_dig web_rev old_rev
   rsh "test -f $RDEPLOY/.env" || die "not bootstrapped: run 'scripts/prod.sh bootstrap' first"
@@ -309,6 +327,7 @@ cmd_deploy() {
     die "migration failed; the running release was NOT touched and .env is back on the old build. Fix forward or see docs/production.md Rollback."
   fi
   save_service_logs || c_warn "the service logs were not kept"
+  wait_for_buyers
   if ! rsh "$DC up -d --wait --wait-timeout 300 --remove-orphans"; then
     # .env stays on the new digests on purpose: part of the stack may already run them, so a
     # straight re-run of this deploy is the idempotent fix. Going back needs the old digests.

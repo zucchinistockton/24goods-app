@@ -73,9 +73,9 @@ function take(raw: string) {
   const v = raw.trim()
   text.value = ''
   if (!v) return
-  held = v
   summary.value = summariseSession(v, kind.value)
-  if (!summary.value.problem) void checkAccount(v)
+  held = summary.value.repaired ?? v // issue #257: text copied from a formatted page is made clean
+  if (!summary.value.problem) void checkAccount(held)
 }
 async function checkAccount(session: string) {
   if (!props.precheck || !props.productId) return

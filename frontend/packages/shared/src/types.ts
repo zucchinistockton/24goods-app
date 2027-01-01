@@ -316,6 +316,9 @@ export interface QuoteCardPayload {
   /** v11 W2: the variant the quote was negotiated for (products with variants). */
   variant_id?: string | null
   variant_name?: string | null
+  /** ADR-092: the amount is all the buyer pays; only these payment methods */
+  final_price?: boolean
+  pay_channels?: string[] | null
 }
 export interface OrderCardPayload {
   order_id: string
@@ -424,6 +427,14 @@ export interface Order {
   refund_reference?: string | null
   /** issue 23: server-computed fee/total per ENABLED channel (pending orders only; else null). */
   channel_totals?: ChannelTotals | null
+  /** ADR-092: no payment fee, whichever method is used. */
+  fee_waived?: boolean
+  /** ADR-092, owner only: a promo code can still be added or taken off. */
+  can_use_promo?: boolean
+  promo_code?: string | null
+  /** ADR-092, staff only: the price was set by staff; the methods staff limited the order to. */
+  price_agreed?: boolean
+  pay_channels?: string[] | null
   /** v11 W1: the variant bought (name as of purchase), null for products without variants. */
   variant_id?: string | null
   variant_name?: string | null
@@ -707,6 +718,19 @@ export interface PromoPreview {
   discount_minor: number
   eligible_subtotal_minor: number
   description: string | null
+  /** ADR-092: the code waives the payment fee, for these items (in request order) */
+  no_fee?: boolean
+  fee_free?: boolean[]
+}
+/** ADR-092: staff change the price of an unpaid order. */
+export interface PriceChange {
+  amount: string
+  reason: string
+  remove_markup: boolean
+  /** `amount` is all the buyer pays: no payment fee on top */
+  final: boolean
+  /** only these payment methods; [] = every one the product allows */
+  pay_channels: string[]
 }
 
 // ---- v5 reseller center (§7) ----
@@ -926,6 +950,8 @@ export interface QuoteInput {
   /** Required by the server when the product has active variants. */
   variant_id?: string
   expires_in_minutes: number
+  final?: boolean
+  pay_channels?: string[]
 }
 export interface AgentInfo {
   id: string

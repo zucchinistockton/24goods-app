@@ -12,7 +12,7 @@ Framework-free: the fee maths is integer-only and shared by orders, checkouts an
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from decimal import Decimal
 from typing import Any
@@ -185,21 +185,50 @@ def channel_by_id(
     return entry_cfg(tenant_settings, allow)
 
 
-def lines_totals(
-    permille: int, lines: list[tuple[int, int]], whole: bool = False
-) -> tuple[int, int]:
-    """``(fee_minor, total_minor)`` for ``[(subtotal, discount)]`` order lines: the fee is
-    ceiled PER LINE (== what create_checkout charges), never on the sum (issue 23 bug A)."""
+def price_before_fee(total_minor: int, permille: int, whole: bool = False) -> int:
+    """The largest subtotal whose total with the channel fee does not exceed ``total_minor`` (the
+    console's calculator, ADR-062, uses the same rule). 0 when even the smallest one costs more."""
+    lo, hi = 0, max(0, total_minor)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if split_amount(mid, permille, 0, whole)[1] <= total_minor:
+            lo = mid
+        else:
+            hi = mid - 1
+    return lo
+
+
+def highest_rate(tenant_settings: dict[str, Any] | None, allow: Allow = None) -> int | None:
+    """The highest fee rate among the channels a buyer could use; ``None`` when there is none."""
+    rates = [
+        c.permille for c in all_channels(tenant_settings) if c.enabled and permitted(c.id, allow)
+    ]
+    return max(rates, default=None)
+
+
+# ``(subtotal, discount)`` or ``(subtotal, discount, fee_waived)``
+FeeLine = tuple[int, int] | tuple[int, int, bool]
+
+
+def rate_for(permille: int, waived: bool) -> int:
+    """The channel's rate, or 0 for an order without a channel fee (ADR-092)."""
+    return 0 if waived else permille
+
+
+def lines_totals(permille: int, lines: Sequence[FeeLine], whole: bool = False) -> tuple[int, int]:
+    """``(fee_minor, total_minor)`` for order lines: the fee is ceiled PER LINE (== what
+    create_checkout charges), never on the sum (issue 23 bug A)."""
     fee = total = 0
-    for sub, disc in lines:
-        f, t = split_amount(sub, permille, disc, whole)
+    for line in lines:
+        waived = len(line) == 3 and line[2]
+        f, t = split_amount(line[0], rate_for(permille, waived), line[1], whole)
         fee += f
         total += t
     return fee, total
 
 
 def totals_by_channel(
-    tenant_settings: dict[str, Any] | None, lines: list[tuple[int, int]], allow: Allow = None
+    tenant_settings: dict[str, Any] | None, lines: Sequence[FeeLine], allow: Allow = None
 ) -> dict[str, dict[str, Any]]:
     """Server truth per enabled (and allowed) channel: ``{id: {fee_minor, amount_minor,
     fee_rate}}``. The buyer apps offer exactly these channels."""
@@ -208,7 +237,12 @@ def totals_by_channel(
         if not c.enabled or not permitted(c.id, allow):
             continue
         fee, total = lines_totals(c.permille, lines, c.whole)
-        out[c.id] = {"fee_minor": fee, "amount_minor": total, "fee_rate": fee_rate(c.permille)}
+        free = bool(lines) and all(len(ln) == 3 and ln[2] for ln in lines)
+        out[c.id] = {
+            "fee_minor": fee,
+            "amount_minor": total,
+            "fee_rate": fee_rate(rate_for(c.permille, free)),
+        }
     return out
 
 

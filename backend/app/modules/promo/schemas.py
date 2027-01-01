@@ -29,8 +29,8 @@ def _aware(v: datetime | None) -> datetime | None:
 
 class PromoIn(BaseModel):
     code: str | None = Field(None, max_length=32)  # omitted -> random 8-char code
-    kind: Literal["percent", "fixed"]
-    value: int = Field(gt=0, le=100_000_000)
+    kind: Literal["percent", "fixed", "no_fee"]
+    value: int = Field(1, gt=0, le=100_000_000)
     min_subtotal_minor: int = Field(0, ge=0, le=10**10)
     max_discount_minor: int | None = Field(None, gt=0, le=10**10)
     starts_at: datetime | None = None
@@ -62,6 +62,10 @@ class PromoIn(BaseModel):
 
     @model_validator(mode="after")
     def _check(self) -> PromoIn:
+        if self.kind == "no_fee":
+            self.value, self.max_discount_minor = 1, None  # neither means anything for this kind
+        elif "value" not in self.model_fields_set:
+            raise ValueError("value is required")
         if self.kind == "percent" and self.value > 1000:
             raise ValueError("percent value is per-mille (1..1000)")
         if self.starts_at and self.ends_at and self.starts_at >= self.ends_at:
@@ -72,7 +76,7 @@ class PromoIn(BaseModel):
 class PromoPatch(BaseModel):
     """Partial update. ``code`` is immutable (redemptions reference it)."""
 
-    kind: Literal["percent", "fixed"] | None = None
+    kind: Literal["percent", "fixed", "no_fee"] | None = None
     value: int | None = Field(None, gt=0, le=100_000_000)
     min_subtotal_minor: int | None = Field(None, ge=0, le=10**10)
     max_discount_minor: int | None = Field(None, gt=0, le=10**10)

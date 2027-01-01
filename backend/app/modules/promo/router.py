@@ -70,6 +70,9 @@ async def validate(
         "discount_minor": ev.discount_minor,
         "eligible_subtotal_minor": ev.eligible_minor,
         "description": service.describe(ev.promo),
+        # ADR-092: the items (in request order) that pay no channel fee with this code
+        "no_fee": ev.no_fee,
+        "fee_free": [ev.no_fee and e for e in ev.eligible],
     }
 
 

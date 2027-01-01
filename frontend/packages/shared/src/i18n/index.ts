@@ -15,7 +15,9 @@ export function mergeMessageTrees(...trees: MessageTree[]): MessageTree {
   for (const t of trees) {
     for (const [k, v] of Object.entries(t)) {
       const cur = out[k]
-      if (typeof v === 'object' && v && typeof cur === 'object' && cur) out[k] = mergeMessageTrees(cur, v)
+      // a list stays a list: as an object it has no `.map`, which broke the built-in quick replies
+      if (Array.isArray(v)) out[k] = v as unknown as MessageTree
+      else if (typeof v === 'object' && v && typeof cur === 'object' && cur) out[k] = mergeMessageTrees(cur, v)
       else if (typeof v === 'object' && v) out[k] = mergeMessageTrees(v)
       else out[k] = v
     }

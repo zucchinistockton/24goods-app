@@ -1,3 +1,4 @@
+import { ref } from 'vue'
 import { ApiClient, createBuyerApi, createRateLimitNotifier, storefrontHeaders, type ApiError } from '@24goods/shared'
 import { siteAccessBlocked, verifiedPay } from './lib/securityChallenge'
 import { currentLocale, i18n } from './i18n'
@@ -9,7 +10,11 @@ export function setUnauthorizedHandler(fn: UnauthorizedHandler): void {
   onUnauthorized = fn
 }
 
+/** The server is restarting and a request waits for it: App.vue shows a short notice. */
+export const serverAway = ref(false)
+
 export const client = new ApiClient({
+  onAway: (away) => (serverAway.value = away),
   baseUrl: '/api/v1',
   onError: (e) => { if(e.code === 'site_visit_required') siteAccessBlocked.value=true },
   getLocale: () => currentLocale(),

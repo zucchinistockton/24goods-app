@@ -105,8 +105,9 @@ describe('promo form', () => {
   it('round trip and display', () => {
     const p = { id: '1', code: 'AB', kind: 'percent' as const, value: 125, currency: 'CNY', min_subtotal_minor: 0, max_discount_minor: null, starts_at: null, ends_at: null, usage_limit: null, per_user_limit: 1, used_count: 0, product_ids: [], category_slugs: [], enabled: true, note: null }
     expect(formFromPromo(p).value).toBe('12.5')
-    expect(promoValueText(p)).toBe('12.5%')
-    expect(promoValueText({ kind: 'fixed', value: 500 })).toBe('¥5.00')
+    expect(promoValueText(p, 'free')).toBe('12.5%')
+    expect(promoValueText({ kind: 'fixed', value: 500 }, 'free')).toBe('¥5.00')
+    expect(promoValueText({ kind: 'no_fee', value: 1 }, 'free')).toBe('free')
   })
   it('random code uses the Crockford alphabet', () => {
     const c = randomCode(8, (n) => Uint8Array.from({ length: n }, (_, i) => i * 37))
