@@ -179,6 +179,8 @@ const cleanSourceLinks = computed(() =>
 )
 /** ADR-063: the only payment channels this product may be paid with; empty = every enabled one. */
 const payChannels = ref<string[]>([])
+/** ADR-093 */
+const terms = reactive({ unlisted: false, final: false })
 const channelOptions = computed(() =>
   ['zpay_alipay', ...CRYPTO_CHANNEL_IDS].map((id) => ({
     id,
@@ -251,6 +253,8 @@ watch(
     cost.value = p?.cost_minor != null ? minorToYuan(p.cost_minor) : d?.cost_minor != null ? minorToYuan(d.cost_minor) : ''
     sourceLinks.value = linksOf(p, d)
     payChannels.value = [...(p?.pay_channels ?? [])]
+    terms.unlisted = p?.unlisted ?? false
+    terms.final = p?.final_price ?? false
     const asf = afterSalesToForm(p?.after_sales_hours, p?.after_sales_months)
     asUnit.value = asf.unit
     asValue.value = asf.value
@@ -345,6 +349,8 @@ function payload(): AdminProductInputV3 & {
   cost_minor: number | null
   source_links: SourceLink[]
   pay_channels: string[] | null
+  unlisted: boolean
+  final_price: boolean
 } {
   const usage = { en: form.usage_en.trim(), 'zh-CN': form.usage_zh.trim() }
   const trim = (o: { en: string; 'zh-CN': string }) => ({ en: o.en.trim(), 'zh-CN': o['zh-CN'].trim() })
@@ -364,6 +370,8 @@ function payload(): AdminProductInputV3 & {
     cost_minor: cost.value.trim() ? yuanToMinor(cost.value) : null,
     source_links: cleanSourceLinks.value,
     pay_channels: payChannels.value.length ? [...payChannels.value] : null,
+    unlisted: terms.unlisted,
+    final_price: terms.final,
     // the fallback text is the English labels (the source locale), else the Chinese ones
     delivery_format: joinFormat(labels.value, form.separator) ?? joinFormat(labelsZh.value, form.separator),
     delivery_format_i18n: { en: joinFormat(labels.value, form.separator) ?? '', 'zh-CN': joinFormat(labelsZh.value, form.separator) ?? '' },
@@ -548,6 +556,14 @@ async function removeImage(url: string) {
             <el-option v-for="c in channelOptions" :key="c.id" :value="c.id" :label="c.label" />
           </el-select>
           <div class="hint muted">{{ t('products.form.payChannelsHint') }}</div>
+        </el-form-item>
+        <el-form-item :label="t('priceTerms.final')">
+          <el-switch v-model="terms.final" />
+          <div class="hint muted">{{ t('custom.finalSwitch') }}</div>
+        </el-form-item>
+        <el-form-item :label="t('custom.linkOnly')">
+          <el-switch v-model="terms.unlisted" />
+          <div class="hint muted">{{ t('custom.linkOnlyHint') }}</div>
         </el-form-item>
         <el-form-item :label="t('products.form.deliveryMode')">
           <el-radio-group v-model="form.delivery_mode" :disabled="!isNew">

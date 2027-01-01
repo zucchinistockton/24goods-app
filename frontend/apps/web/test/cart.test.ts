@@ -28,6 +28,21 @@ describe('cart totals use the server fee rule (issue 23 A)', () => {
     expect(cart.totals(30)).toMatchObject({ subtotal: '5.05', fee: '0.20', total: '5.25' })
     expect(cart.totals(0)).toMatchObject({ fee: '0.00', total: '5.05' })
   })
+
+  it('a final price has no fee, the other lines keep theirs (ADR-093)', () => {
+    localStorage.clear()
+    const cart = useCartStore()
+    const line = { title: 'x', cover: null, currency: 'CNY', stock: null, available: true, max_qty: 10, needs_input: false, qty: 1 }
+    for (const id of ['a', 'b']) cart.add(id, 1)
+    const lines = [
+      { ...line, product_id: 'a', unit_price: '200.00', line_subtotal: '200.00', final_price: true },
+      { ...line, product_id: 'b', unit_price: '100.00', line_subtotal: '100.00' },
+    ]
+    cart.quote = { lines, subtotal: '300.00', fee: '5.00', fee_rate: '5%', total: '305.00', currency: 'CNY' }
+    expect(cart.totals(50)).toMatchObject({ fee: '5.00', total: '305.00', waived: false })
+    cart.setSelected('b', false)
+    expect(cart.totals(50)).toMatchObject({ fee: '0.00', total: '200.00', waived: true })
+  })
 })
 
 describe('buyer information never reaches storage (issue 49 A)', () => {

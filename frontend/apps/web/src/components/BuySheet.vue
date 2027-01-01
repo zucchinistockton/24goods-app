@@ -133,8 +133,8 @@ const isSms = computed(() => p.value?.delivery_mode === 'upstream_sms')
 const maxQty = computed(() => (p.value && !isDirect.value && !isSms.value && !needsHalf.value ? maxOrderQty(p.value) : 1))
 const subtotal = computed(() => (p.value ? (multiplyAmount(p.value.price, qty.value) ?? p.value.price) : '0.00'))
 const discountMinor = computed(() => (promo.value && !promo.value.stale ? promo.value.discount_minor : 0))
-/** ADR-092: a code that waives the payment fee */
-const noFee = computed(() => !!promo.value && !promo.value.stale && promo.value.fee_free[0] === true)
+/** ADR-092: a code that waives the payment fee; ADR-093: a final price */
+const noFee = computed(() => p.value?.final_price === true || (!!promo.value && !promo.value.stale && promo.value.fee_free[0] === true))
 const bd = computed(() => feeBreakdown(subtotal.value, discountMinor.value, noFee.value ? 0 : site.permille, site.feeWhole))
 const promoField = ref<InstanceType<typeof PromoField> | null>(null)
 const promoItems = computed(() =>

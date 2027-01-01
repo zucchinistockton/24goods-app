@@ -216,6 +216,8 @@ class ProductIn(BaseModel):
     delivery_format_i18n: dict[str, str] = Field(default_factory=dict)
     delivery_separator: str = "----"
     pay_channels: list[str] | None = Field(None, max_length=32)  # None = every enabled channel
+    unlisted: bool = False  # ADR-093: in no list; only whoever has the link finds it
+    final_price: bool = False  # the price is all the buyer pays, no channel fee on top
     redeem_url: str | None = None
     usage_i18n: dict[str, str] = Field(default_factory=dict)
     after_sales_hours: int | None = Field(None, ge=0, le=8760)
@@ -359,6 +361,8 @@ class ProductPatch(BaseModel):
     delivery_format: str | None = None
     delivery_format_i18n: dict[str, str] | None = None  # {} clears it
     pay_channels: list[str] | None = Field(None, max_length=32)  # null / [] = every channel
+    unlisted: bool | None = None
+    final_price: bool | None = None
     delivery_separator: str | None = None
     redeem_url: str | None = None
     usage_i18n: dict[str, str] | None = None

@@ -104,7 +104,7 @@ export const useCartStore = defineStore('cart', () => {
   const currency = computed(() => quote.value?.currency ?? 'CNY')
   /** Display-only totals for the selected, available lines (the server recomputes at checkout). */
   /** `free`: per payable line, a code waives its payment fee (ADR-092). */
-  function totals(permille: number, discountMinor = 0, whole = false, free: readonly boolean[] = []): { subtotal: string; fee: string; total: string; discount: string } {
+  function totals(permille: number, discountMinor = 0, whole = false, free: readonly boolean[] = []): { subtotal: string; fee: string; total: string; discount: string; waived: boolean } {
     // per-line ceiling exactly like the server (issue 23 A); the server recomputes at checkout
     const subs: string[] = []
     const waived: boolean[] = []
@@ -112,10 +112,10 @@ export const useCartStore = defineStore('cart', () => {
       const q = quoteByProduct.value.get(l.key)
       if (!q) return
       subs.push(lineSubtotal(l, q))
-      waived.push(free[i] === true)
+      waived.push(free[i] === true || q.final_price === true) // ADR-093: a final price has no fee
     })
     const b = feeBreakdownLines(subs, permille, discountMinor, undefined, whole, waived)
-    return { subtotal: b.subtotal, fee: b.fee, total: b.total, discount: b.discount }
+    return { subtotal: b.subtotal, fee: b.fee, total: b.total, discount: b.discount, waived: waived.length > 0 && waived.every(Boolean) }
   }
   function lineSubtotal(l: CartLine, q: CartQuoteLine): string {
     // unit price × current qty (the quote may be older than the last stepper tap)

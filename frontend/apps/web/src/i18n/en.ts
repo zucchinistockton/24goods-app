@@ -203,6 +203,8 @@ export default {
     manualDelivery: 'Delivery from seller',
     attachment: 'Attachment',
     openAttachment: 'Open attachment',
+    deliveryUpdated: 'Updated {at}',
+    deliveryVersion: 'Earlier version {n} · {at}',
     confirm: 'Confirm received',
     confirmTitle: 'Confirm receipt?',
     confirmMessage: 'Confirm you have received the goods. This completes the order.',

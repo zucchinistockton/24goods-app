@@ -587,7 +587,7 @@ async def buy_now(
             "This product is not sold on reseller storefronts", code="direct_not_on_storefront"
         )
     pricer = await Pricer.load(db, storefront)
-    if pricer is not None and pricer.is_hidden(product.id):
+    if pricer is not None and pricer.hides(product):
         raise NotFound("Product not found")
     variant = await variants.resolve(db, buyer.tenant_id, product, variant_id)
     base = variant.price_minor if variant else product.price_minor
@@ -753,7 +753,7 @@ async def buy_now(
             tenant_id=buyer.tenant_id,
             user=buyer,
             code=promo_code,
-            lines=[PromoLine(product.id, product.category, subtotal)],
+            lines=[PromoLine(product.id, product.category, subtotal, product.final_price)],
             currency=product.currency,
             lock=True,  # promo row FOR UPDATE until commit: limits + reserve are atomic
         )
@@ -775,7 +775,7 @@ async def buy_now(
         buyer_input=value,
         discount_minor=ev.discount_minor if ev else 0,
         promo_code_id=ev.promo.id if ev else None,
-        fee_waived=ev.no_fee if ev else False,
+        fee_waived=product.final_price or (ev.no_fee if ev else False),
         reseller_id=storefront.id if storefront else None,
         reseller_markup_minor=markup,
         enforce_cap=False,  # done above, before the promo lock

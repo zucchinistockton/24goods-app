@@ -14,7 +14,7 @@ from app.core.deps import client_ip, current_user, get_db, get_res
 from app.core.errors import Forbidden, InvalidState, NotFound, Validation
 from app.core.ratelimit import enforce
 from app.core.resources import Resources
-from app.models import Attachment, Conversation, Message, Order, User
+from app.models import Attachment, Conversation, Message, Order, OrderDelivery, User
 from app.modules.chat import service
 from app.modules.chat.messages import post_system
 from app.modules.chat.schemas import EditIn
@@ -181,6 +181,13 @@ async def recall(
                 exists().where(
                     Order.tenant_id == user.tenant_id,
                     Order.manual_delivery_attachment_id == msg.attachment_id,
+                )
+            )
+        ) or await db.scalar(  # ADR-093: a file of any version of a delivery stays
+            select(
+                exists().where(
+                    OrderDelivery.tenant_id == user.tenant_id,
+                    OrderDelivery.file_ids.contains([msg.attachment_id]),
                 )
             )
         )

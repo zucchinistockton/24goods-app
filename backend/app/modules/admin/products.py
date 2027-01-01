@@ -86,6 +86,8 @@ def _summary(p: Product) -> dict[str, Any]:
         "preorder": p.preorder,
         "redeem_url": p.redeem_url,
         "pay_channels": p.pay_channels,
+        "unlisted": p.unlisted,
+        "final_price": p.final_price,
         "archived_at": p.archived_at.isoformat() if p.archived_at else None,
     }
 
@@ -183,6 +185,8 @@ async def create(
         delivery_format=body.delivery_format,
         delivery_format_i18n=body.delivery_format_i18n,
         pay_channels=body.pay_channels,
+        unlisted=body.unlisted,
+        final_price=body.final_price,
         delivery_separator=body.delivery_separator,
         redeem_url=body.redeem_url,
         usage_i18n=body.usage_i18n,
@@ -269,7 +273,15 @@ async def patch(
         # switching to manual: finite default like create (unless the admin sent a value)
         if "manual_stock" not in data:
             p.manual_stock = 1
-    for key in ("delivery_mode", "category", "status", "delivery_separator", "group_sort"):
+    for key in (
+        "delivery_mode",
+        "category",
+        "status",
+        "delivery_separator",
+        "group_sort",
+        "unlisted",
+        "final_price",
+    ):
         if data.get(key) is not None:
             setattr(p, key, data[key])
     # nullable fields: an explicit null clears them (site default / no format / no link)

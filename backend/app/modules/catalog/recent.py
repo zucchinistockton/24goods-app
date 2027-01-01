@@ -63,6 +63,7 @@ async def recent_purchases(
                 Order.delivered_at >= since,
                 Order.reseller_id.is_(None),
                 Product.status == "active",
+                Product.unlisted.is_(False),
             )
             .order_by(Order.delivered_at.desc())
             .limit(LIMIT)

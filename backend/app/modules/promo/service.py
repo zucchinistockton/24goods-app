@@ -66,6 +66,7 @@ class PromoLine:
     product_id: uuid.UUID
     category: str
     subtotal_minor: int  # price * qty of the order this line becomes
+    final_price: bool = False  # ADR-093: the product has no fee that a code could waive
 
 
 @dataclass
@@ -117,7 +118,11 @@ def compute(promo: PromoCode, lines: list[PromoLine], currency: str) -> tuple[in
     """``(discount, eligible_subtotal, per-line allocation)`` or raise a :class:`PromoError`."""
     if promo.currency != currency:
         raise PromoError("promo_not_applicable")
-    elig = [i for i, ln in enumerate(lines) if covers(promo, ln)]
+    elig = [
+        i
+        for i, ln in enumerate(lines)
+        if covers(promo, ln) and not (promo.kind == "no_fee" and ln.final_price)
+    ]
     eligible = sum(lines[i].subtotal_minor for i in elig)
     if eligible <= 0:
         raise PromoError("promo_not_applicable")
@@ -231,7 +236,7 @@ async def lines_for(
     for pid, qty, vid in items:
         v = variants_svc.pick_variant(vrows.get(pid, []), vid)
         unit = v.price_minor if v else prods[pid].price_minor
-        out.append(PromoLine(pid, prods[pid].category, unit * qty))
+        out.append(PromoLine(pid, prods[pid].category, unit * qty, prods[pid].final_price))
     return out
 
 

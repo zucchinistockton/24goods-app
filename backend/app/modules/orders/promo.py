@@ -79,9 +79,9 @@ async def change_code(
     if had:
         await promo_svc.release(db, order_id=order.id, tenant_id=order.tenant_id, expect=True)
     ev = None
+    product = await get_scoped(db, Product, order.product_id, order.tenant_id)
     if code is not None:
         require_feature(ts, "promo_codes")
-        product = await get_scoped(db, Product, order.product_id, order.tenant_id)
         if product is None:
             raise PromoError("promo_not_applicable")
         ev = await promo_svc.evaluate(
@@ -89,11 +89,16 @@ async def change_code(
             tenant_id=order.tenant_id,
             user=user,
             code=code,
-            lines=[PromoLine(product.id, product.category, order.subtotal_minor)],
+            lines=[
+                PromoLine(product.id, product.category, order.subtotal_minor, product.final_price)
+            ],
             currency=order.currency,
             lock=True,
         )
     discount, waived = (ev.discount_minor, ev.no_fee) if ev is not None else (0, False)
+    # a final-price product (ADR-093) has no fee with or without a code
+    final = product.final_price if product is not None else False
+    waived = waived or final or (old["old_fee_waived"] is True and not had)
     allow = await paychannels.for_orders(db, order.tenant_id, [order])
     cfg = channel_by_id(ts, order.channel, allow)  # the chosen channel's rate, else the first one's
     permille = rate_for(cfg.permille, waived)

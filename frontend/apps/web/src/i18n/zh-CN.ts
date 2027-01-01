@@ -201,6 +201,8 @@ const zhCN: WebMessages = {
     manualDelivery: '卖家发货内容',
     attachment: '附件',
     openAttachment: '打开附件',
+    deliveryUpdated: '更新于 {at}',
+    deliveryVersion: '历史版本 {n} · {at}',
     confirm: '确认收货',
     confirmTitle: '确认收货？',
     confirmMessage: '请确认你已收到商品，确认后订单将完成。',

@@ -63,6 +63,11 @@ class Pricer:
         o = self._ov.get(product_id)
         return bool(o and o.hidden)
 
+    def hides(self, p: Product) -> bool:
+        """Not offered here: hidden by the reseller, or sold only through its own link of the
+        shop (ADR-093)."""
+        return p.unlisted or self.is_hidden(p.id)
+
     def markup(self, p: Product, base: int | None = None) -> int:
         """``base`` = the variant's price when buying a variant (default: the product's)."""
         o = self._ov.get(p.id)

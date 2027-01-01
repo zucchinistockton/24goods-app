@@ -44,7 +44,15 @@ export interface ProductDeliveryFields {
   subscription: ProductSubscription | null
 }
 export type AdminProductV3 = AdminProduct & Partial<ProductDeliveryFields>
-export type AdminProductInputV3 = AdminProductInput & Partial<ProductDeliveryFields>
+export type AdminProductInputV3 = AdminProductInput &
+  Partial<ProductDeliveryFields> & {
+    /** ADR-093 */
+    unlisted?: boolean
+    final_price?: boolean
+    pay_channels?: string[] | null
+    manual_stock?: number | null
+    delivery_eta_hours?: number | null
+  }
 
 // ---------------- cards (§8) ----------------
 export interface CardRowV3 {

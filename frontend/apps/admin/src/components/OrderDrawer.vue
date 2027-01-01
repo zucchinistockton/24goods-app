@@ -2,10 +2,8 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRouter } from 'vue-router'
-import type { UploadRequestOptions } from 'element-plus'
 import {
   compareAmount,
-  compressImage,
   cryptoChannelLabel,
   isApiError,
   isCryptoChannel,
@@ -14,15 +12,11 @@ import {
   formatDateTime,
   formatRelative,
   formatMoney,
-  imageExtension,
   isValidAmount,
   multiplyAmount,
   normalizeAmount,
-  safeAssetUrl,
   textWeight,
-  usePasteImage,
   visibleEmail,
-  type Attachment,
   type Order,
 } from '@24goods/shared'
 import { api, apiV4 } from '../api'
@@ -32,6 +26,8 @@ import { isValidRefundReference } from '../lib/afterSales'
 import { useAuthStore } from '../stores/auth'
 import { marginMinor, minorToYuan, yuanToMinor } from '../lib/money'
 import CloseOrderDialog from './CloseOrderDialog.vue'
+import DeliverDialog, { type DeliverMode } from './DeliverDialog.vue'
+import DeliveryVersion from './DeliveryVersion.vue'
 import { buildBuyerTemplate, clockTime, htmlToText } from '../lib/orderText'
 import OrderStatusTag from './OrderStatusTag.vue'
 import PriceTerms from './PriceTerms.vue'
@@ -266,49 +262,9 @@ async function submitPrice() {
   }
 }
 
-// ---- manual deliver ----
-const deliverDlg = ref(false)
-const deliver = reactive({ text: '', attachment: null as Attachment | null, uploading: false, busy: false, error: '' })
-function openDeliver() {
-  deliver.text = ''
-  deliver.attachment = null
-  deliver.error = ''
-  deliverDlg.value = true
-}
-function uploadAttachment(opt: UploadRequestOptions) {
-  return uploadDeliverFile(opt.file)
-}
-usePasteImage(window, (files) => void uploadDeliverFile(files[0]), deliverDlg)
-async function uploadDeliverFile(file: File) {
-  if (deliver.uploading) return
-  deliver.uploading = true
-  try {
-    const c = await compressImage(file)
-    deliver.attachment = await api.upload(c.blob, { kind: 'image', filename: `delivery.${imageExtension(c.blob.type || file.type)}` })
-  } catch (e) {
-    toastError(e)
-  } finally {
-    deliver.uploading = false
-  }
-}
-async function submitDeliver() {
-  const o = order.value
-  if (!o || deliver.busy) return
-  if (!deliver.text.trim()) {
-    deliver.error = t('orders.textRequired')
-    return
-  }
-  deliver.busy = true
-  try {
-    applyUpdate(await api.orders.deliver(o.id, deliver.text.trim(), deliver.attachment?.id))
-    toastOk(t('orders.delivered'))
-    deliverDlg.value = false
-  } catch (e) {
-    toastError(e)
-  } finally {
-    deliver.busy = false
-  }
-}
+// ---- manual delivery: hand over, change, after-sales period (ADR-093) ----
+const deliverMode = ref<DeliverMode | null>(null)
+const canChangeDelivery = computed(() => ['delivered', 'completed'].includes(order.value?.status ?? '') && order.value?.delivery_mode === 'manual')
 
 // ---- close order (§3) ----
 const closeDlg = ref(false)
@@ -477,7 +433,11 @@ defineExpose({ reload: () => props.orderId && load(props.orderId) })
         </div>
         <div class="actions">
           <el-button v-if="canChangePrice" type="primary" plain @click="openPrice">{{ t('orders.changePrice') }}</el-button>
-          <el-button v-if="canDeliver" type="success" @click="openDeliver">{{ t('orders.deliver') }}</el-button>
+          <el-button v-if="canDeliver" type="success" @click="deliverMode = 'deliver'">{{ t('orders.deliver') }}</el-button>
+          <template v-if="canChangeDelivery">
+            <el-button type="primary" plain @click="deliverMode = 'update'">{{ t('custom.update') }}</el-button>
+            <el-button plain @click="deliverMode = 'period'">{{ t('custom.period') }}</el-button>
+          </template>
           <el-button v-if="canRequeue" type="warning" plain :loading="requeueBusy" @click="requeue">{{ t('orders.requeue') }}</el-button>
           <el-button v-if="canRefund" type="danger" plain @click="openRefund">{{ t('orders.refund') }}</el-button>
           <el-button v-if="canClose" type="danger" plain @click="closeDlg = true">{{ t('orders.close') }}</el-button>
@@ -596,19 +556,17 @@ defineExpose({ reload: () => props.orderId && load(props.orderId) })
             <RouterLink :to="{ path: '/after-sales', query: { open: order.after_sales.id } }">{{ t(`afterSales.status.${order.after_sales.status}`) }}</RouterLink>
           </el-descriptions-item>
           <el-descriptions-item v-if="order.manual_delivery" :label="t('orders.info.manualDelivery')">
-            <p class="pre">{{ order.manual_delivery.text }}</p>
+            <DeliveryVersion :text="order.manual_delivery.text" :files="order.manual_delivery.files ?? (order.manual_delivery.attachment ? [order.manual_delivery.attachment] : [])" />
             <div class="copy-row">
-              <el-button size="small" @click="copyDelivery">{{ t('orders.copyText') }}</el-button>
+              <el-button v-if="order.manual_delivery.text" size="small" @click="copyDelivery">{{ t('orders.copyText') }}</el-button>
               <el-button size="small" @click="copyBuyerMessage">{{ t('orders.copyBuyer') }}</el-button>
             </div>
-            <el-image
-              v-if="order.manual_delivery.attachment?.kind === 'image'"
-              :src="safeAssetUrl(order.manual_delivery.attachment.url) ?? undefined"
-              :preview-src-list="[safeAssetUrl(order.manual_delivery.attachment.url) ?? '']"
-              fit="cover"
-              class="att"
-              preview-teleported
-            />
+            <div v-if="order.manual_delivery.updated_at" class="muted small hint">{{ t('custom.updatedAt', { at: formatDateTime(order.manual_delivery.updated_at, locale) }) }}</div>
+            <el-collapse v-if="order.manual_delivery.history?.length" data-test="delivery-history">
+              <el-collapse-item v-for="v in order.manual_delivery.history" :key="v.version" :title="t('custom.version', { n: v.version, at: formatDateTime(v.created_at, locale) })">
+                <DeliveryVersion :text="v.text" :files="v.files" />
+              </el-collapse-item>
+            </el-collapse>
           </el-descriptions-item>
         </el-descriptions>
 
@@ -671,24 +629,7 @@ defineExpose({ reload: () => props.orderId && load(props.orderId) })
       </template>
     </el-dialog>
 
-    <el-dialog v-model="deliverDlg" :title="t('orders.deliver')" width="min(520px, 94vw)" append-to-body>
-      <el-form label-position="top" @submit.prevent="submitDeliver">
-        <el-form-item :label="t('orders.deliverText')" :error="deliver.error">
-          <el-input v-model="deliver.text" type="textarea" :rows="6" :placeholder="t('orders.deliverPlaceholder')" maxlength="4000" show-word-limit />
-        </el-form-item>
-        <el-form-item :label="t('orders.attachment')">
-          <el-upload :show-file-list="false" :http-request="uploadAttachment" accept="image/jpeg,image/png,image/webp">
-            <el-button :loading="deliver.uploading">{{ t('products.form.upload') }}</el-button>
-          </el-upload>
-          <div class="hint muted full">{{ t('paste.tip') }}</div>
-          <el-image v-if="deliver.attachment" :src="safeAssetUrl(deliver.attachment.url) ?? undefined" fit="cover" class="att" />
-        </el-form-item>
-      </el-form>
-      <template #footer>
-        <el-button @click="deliverDlg = false">{{ t('common.cancel') }}</el-button>
-        <el-button type="success" :loading="deliver.busy" @click="submitDeliver">{{ t('orders.deliver') }}</el-button>
-      </template>
-    </el-dialog>
+    <DeliverDialog :mode="deliverMode" :order="order" @close="deliverMode = null" @done="applyUpdate" />
 
     <el-dialog v-model="refundDlg" :title="t('orders.refund')" width="min(460px, 94vw)" append-to-body>
       <el-alert type="warning" :closable="false" show-icon :title="t('orders.refundHint')" class="gap" />
@@ -767,11 +708,5 @@ defineExpose({ reload: () => props.orderId && load(props.orderId) })
 }
 .gap {
   margin-bottom: 12px;
-}
-.att {
-  width: 96px;
-  height: 96px;
-  border-radius: 8px;
-  margin-top: 8px;
 }
 </style>

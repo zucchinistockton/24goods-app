@@ -10,7 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import Unavailable, UploadRejected
 from app.core.security import STAFF_ROLES
-from app.models import Attachment, Conversation, Message, Order, User
+from app.models import Attachment, Conversation, Message, Order, OrderDelivery, User
 from app.modules.uploads.processing import (
     MAX_FILE_BYTES,
     MAX_IMAGE_BYTES,
@@ -106,7 +106,10 @@ async def create_upload(
         kind=kind,
         processed=processed,
         duration_ms=duration,
-        name=sanitize_filename(file.filename) if kind == "file" else None,
+        # staff deliver configuration files: .yaml and the like keep their ending (ADR-093)
+        name=sanitize_filename(file.filename, keep=user.role in STAFF_ROLES)
+        if kind == "file"
+        else None,
     )
     await db.commit()
     return att
@@ -151,4 +154,18 @@ async def can_read(db: AsyncSession, att: Attachment, user: User) -> bool:
             )
         )
     )
-    return bool(in_order)
+    if in_order:
+        return True
+    # every version of a delivery stays readable for its buyer (ADR-093)
+    in_version = await db.scalar(
+        select(
+            exists().where(
+                OrderDelivery.tenant_id == user.tenant_id,
+                OrderDelivery.file_ids.contains([att.id]),
+                OrderDelivery.order_id == Order.id,
+                Order.tenant_id == user.tenant_id,
+                Order.buyer_id == user.id,
+            )
+        )
+    )
+    return bool(in_version)

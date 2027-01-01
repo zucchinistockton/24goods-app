@@ -88,6 +88,13 @@ export const DEFAULT_PAY_CHANNEL = 'zpay_alipay'
 // `isUsdtChannel` lived here and tested `usdt_` only, which read a USDC channel as a card payment.
 // Use `isCryptoChannel` from ./payChannels (both coins, every BEpusdt network).
 
+/** ADR-093 */
+export interface DeliveryInput {
+  text: string
+  attachment_ids: string[]
+}
+export type AfterSalesPeriodInput = { hours: number } | { months: number }
+
 export interface UploadOptions {
   kind: 'image' | 'voice' | 'file'
   /** voice only, ≤ 60000 */
@@ -470,8 +477,12 @@ export function createAdminApi(c: ApiClient) {
       get: (id: string) => c.get<AdminOrderDetail>(`/admin/orders/${seg(id)}`),
       changePrice: (id: string, b: PriceChange, confirm_open_payment = false) =>
         c.patch<Order>(`/admin/orders/${seg(id)}/price`, { ...b, confirm_open_payment }),
-      deliver: (id: string, text: string, attachment_id?: string) =>
-        c.post<Order>(`/admin/orders/${seg(id)}/deliver`, attachment_id ? { text, attachment_id } : { text }),
+      deliver: (id: string, b: DeliveryInput & { after_sales?: AfterSalesPeriodInput }) =>
+        c.post<Order>(`/admin/orders/${seg(id)}/deliver`, b),
+      /** ADR-093: a new version of a delivery; the earlier ones are kept. */
+      updateDelivery: (id: string, b: DeliveryInput) => c.put<Order>(`/admin/orders/${seg(id)}/delivery`, b),
+      /** ADR-093: counted from the delivery. */
+      setAfterSalesPeriod: (id: string, b: AfterSalesPeriodInput) => c.put<Order>(`/admin/orders/${seg(id)}/after-sales-period`, b),
       cancel: (id: string, reason: string) =>
         c.post<Order>(`/admin/orders/${seg(id)}/cancel`, { reason }),
     },

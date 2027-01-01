@@ -102,7 +102,9 @@ async def list_products(
     storefront: Storefront | None = None,
     sort: str | None = None,
 ) -> dict:
-    stmt = select(Product).where(Product.status == "active", sellable())
+    stmt = select(Product).where(
+        Product.status == "active", Product.unlisted.is_(False), sellable()
+    )
     ts = await tenant_settings(db, tenant_id)
     pricer = await Pricer.load(db, storefront)
     if pricer is not None and pricer.hidden_ids():  # products this reseller hides
@@ -143,7 +145,7 @@ async def product_detail(
     if p.delivery_mode == "upstream_vcc" and not vcc_sales_enabled():
         raise NotFound("Product not found")
     pricer = await Pricer.load(db, storefront)
-    if pricer is not None and pricer.is_hidden(p.id):
+    if pricer is not None and pricer.hides(p):
         raise NotFound("Product not found")
     stock = (await product_stock(db, [p])).get(p.id)
     ts = await tenant_settings(db, tenant_id)
@@ -177,7 +179,7 @@ s30 AS (
 SELECT p.id FROM products p
 LEFT JOIN co ON co.product_id = p.id
 LEFT JOIN s30 ON s30.product_id = p.id
-WHERE p.tenant_id = :tid AND p.status = 'active'
+WHERE p.tenant_id = :tid AND p.status = 'active' AND NOT p.unlisted
   AND (:vcc_ok OR p.delivery_mode <> 'upstream_vcc')
   AND NOT (p.id = ANY(:excl))
   AND NOT (p.category = ANY(:dis))
@@ -233,12 +235,14 @@ async def products_by_ids(
     if not ids:
         return []
     stmt = select(Product).where(Product.id.in_(ids), Product.status == "active", sellable())
-    if hide_disabled and (hidden := await disabled_slugs(db, tenant_id)):
-        stmt = stmt.where(Product.category.not_in(hidden))
+    if hide_disabled:
+        stmt = stmt.where(Product.unlisted.is_(False))
+        if hidden := await disabled_slugs(db, tenant_id):
+            stmt = stmt.where(Product.category.not_in(hidden))
     rows = {p.id: p for p in await db.scalars(stmt)}
     pricer = await Pricer.load(db, storefront)
     if pricer is not None:
-        rows = {i: p for i, p in rows.items() if not pricer.is_hidden(i)}
+        rows = {i: p for i, p in rows.items() if not pricer.hides(p)}
     stock = await product_stock(db, rows.values())
     ts = await tenant_settings(db, tenant_id)
     kept = [i for i in ids if i in rows]

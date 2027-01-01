@@ -178,11 +178,19 @@ MAX_FILE_BYTES = 1024 * 1024
 _NAME_BAD = re.compile(r"[^\w .()\[\]+-]", re.UNICODE)
 
 
-def sanitize_filename(raw: str | None) -> str:
+# Plain text whatever the name says (``process_text``); always sent as ``text/plain`` with nosniff.
+TEXT_ENDINGS = ("yaml", "yml", "json", "toml", "ini", "conf", "cfg", "csv", "md", "log", "ovpn")
+
+
+def sanitize_filename(raw: str | None, *, keep: bool = False) -> str:
     """Display name only (the stored key is random): basename, no control/path/odd chars,
-    forced ``.txt`` extension, at most 100 characters."""
+    forced ``.txt`` extension, at most 100 characters. ``keep``: the endings of ``TEXT_ENDINGS``
+    stay."""
     name = (raw or "").replace("\\", "/").rsplit("/", 1)[-1]
     name = _NAME_BAD.sub("_", unicodedata.normalize("NFKC", name)).strip(" .")
+    stem, dot, end = name.rpartition(".")
+    if keep and dot and stem.strip(" .") and end.lower() in TEXT_ENDINGS:
+        return f"{stem.strip(' .')[: 99 - len(end)]}.{end.lower()}"
     stem = name[:-4] if name.lower().endswith(".txt") else name
     stem = stem.strip(" .")[:96]
     return (stem or "message") + ".txt"

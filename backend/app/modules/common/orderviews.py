@@ -93,12 +93,9 @@ def _allow(o: Order, p: Product | None) -> frozenset[str] | None:
 async def order_views(
     db: AsyncSession, orders: list[Order], *, owner_id: uuid.UUID | None, lang: str = "en"
 ) -> list[dict[str, Any]]:
-    att_ids = {o.manual_delivery_attachment_id for o in orders if o.manual_delivery_attachment_id}
-    atts: dict[uuid.UUID, Attachment] = {}
-    if att_ids:
-        atts = {
-            a.id: a for a in await db.scalars(select(Attachment).where(Attachment.id.in_(att_ids)))
-        }
+    from app.modules.orders import deliveries  # it reads the views of this package
+
+    delivered = await deliveries.views(db, orders)
     pids = {o.product_id for o in orders if o.product_id}
     products: dict[uuid.UUID, Product] = {}
     if pids:
@@ -177,9 +174,7 @@ async def order_views(
             reseller=resellers.get(o.reseller_id) if o.reseller_id else None,
             promo_code=promos.get(o.promo_code_id) if o.promo_code_id else None,
             viewer_is_owner=owner_id is not None and o.buyer_id == owner_id,
-            attachment=atts.get(o.manual_delivery_attachment_id)
-            if o.manual_delivery_attachment_id
-            else None,
+            manual=delivered.get(o.id),
             product=products.get(o.product_id) if o.product_id else None,
             ticket=tickets.get(o.id),
             lang=lang,

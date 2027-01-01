@@ -66,6 +66,7 @@ async def insert_message(
 SYSTEM_TEXT: dict[str, str] = {
     "paid": "Payment received.",
     "delivered": "Your order has been delivered.",
+    "delivery_updated": "The delivery of your order was updated. Open the order to see it.",
     "completed": "Order completed. Thank you!",
     "expired": "The order expired before payment.",
     "manual_review": (

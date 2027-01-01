@@ -25,7 +25,7 @@ from app.models.growth import (
 )
 from app.models.inventory import CardBatch, CardStock, Delivery, DeliveryEdit
 from app.models.ledger import LedgerEntry
-from app.models.orders import Checkout, Order, OrderEvent, Payment
+from app.models.orders import Checkout, Order, OrderDelivery, OrderEvent, Payment
 from app.models.payment_config import LegacyPayUrl, PaymentAttempt, PaymentGateway, PaymentTest
 from app.models.procurement import (
     HalfPriceCheck,
@@ -72,6 +72,7 @@ __all__ = [
     "Message",
     "OperationEvent",
     "Order",
+    "OrderDelivery",
     "OrderEvent",
     "Outbox",
     "Payment",

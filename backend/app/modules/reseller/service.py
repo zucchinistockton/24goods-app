@@ -450,7 +450,10 @@ async def list_products(
     db: AsyncSession, r: Reseller, rcfg: dict[str, Any], page: Page, q: str | None, lang: str
 ) -> dict[str, Any]:
     stmt = select(Product).where(
-        Product.tenant_id == r.tenant_id, Product.status == "active", sellable()
+        Product.tenant_id == r.tenant_id,
+        Product.status == "active",
+        Product.unlisted.is_(False),
+        sellable(),
     )
     stmt = apply_search(stmt, q)
     await prepare_search(db, q)
@@ -532,6 +535,7 @@ async def put_product(
             Product.id == product_id,
             Product.tenant_id == r.tenant_id,
             Product.status == "active",
+            Product.unlisted.is_(False),
             sellable(),
         )
     )

@@ -36,6 +36,7 @@ from app.modules.common.orderviews import REFUND_PREFIX
 from app.modules.common.sitedefaults import AFTER_SALES_REOPEN_EXTENSION
 from app.modules.common.views import after_sales_view, iso
 from app.modules.content.site import tenant_settings
+from app.modules.orders import deliveries
 from app.modules.orders.events import add_event, snapshot
 from app.modules.orders.service import get_owned, release_manual_stock
 from app.modules.payments.ledger import Line, post_txn
@@ -314,7 +315,9 @@ async def act(
             text = (body.delivery_text or "").strip()
             if not text:
                 raise Validation("delivery_text is required to replace a manual delivery")
-            order.manual_delivery_text = text
+            await deliveries.add_version(
+                db, order, text, await deliveries.current_files(db, order), staff
+            )
             order.version += 1
             t.status = "replaced"
             detail["delivery_text_chars"] = len(text)

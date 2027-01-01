@@ -380,7 +380,7 @@ async function submit() {
           :currency="currency"
           :label="site.channel?.label"
           :rate="site.channel?.fee_rate"
-          :waived="feeFree.length > 0 && feeFree.every(Boolean)"
+          :waived="totals.waived"
           hide-when-free
         />
         <van-checkbox v-if="hasPreorder" v-model="preorderOk" shape="square" icon-size="18px" class="preorder-ack">{{ t('preorder.cartAck') }}</van-checkbox>

@@ -15,7 +15,6 @@ import {
   formatDateTime,
   formatPrice,
   isApiError,
-  safeAssetUrl,
   type AccountEdit,
   type AfterSales,
   type AfterSalesReason,
@@ -32,6 +31,7 @@ import AfterSalesSheet from '../components/AfterSalesSheet.vue'
 import AfterSalesStatus from '../components/AfterSalesStatus.vue'
 import BuyerInputSheet from '../components/BuyerInputSheet.vue'
 import ContactChannels from '../components/ContactChannels.vue'
+import DeliveryFiles from '../components/DeliveryFiles.vue'
 import FeeLines from '../components/FeeLines.vue'
 import OrderPromo from '../components/OrderPromo.vue'
 import PreorderBadge from '../components/PreorderBadge.vue'
@@ -45,7 +45,7 @@ import DirectOrderPanel from '../components/DirectOrderPanel.vue'
 import SmsCodePanel from '../components/SmsCodePanel.vue'
 import { useRealtimeStore } from '../stores/realtime'
 import { useSiteStore } from '../stores/site'
-import { confirm, showImagePreview, showSuccessToast, showToast, toastError } from '../ui'
+import { confirm, showSuccessToast, showToast, toastError } from '../ui'
 
 const { t, te, locale } = useI18n()
 const route = useRoute()
@@ -54,7 +54,6 @@ const rt = useRealtimeStore()
 const site = useSiteStore()
 
 const order = ref<Order | null>(null)
-const attachmentUrl = computed(() => safeAssetUrl(order.value?.manual_delivery?.attachment?.url))
 const loading = ref(true)
 const notFound = ref(false)
 const paying = ref(false)
@@ -376,9 +375,6 @@ async function confirmReceived() {
   }
 }
 
-function previewAttachment(url: string) {
-  showImagePreview({ images: [url], closeable: true })
-}
 function back() {
   goBack(router, '/orders')
 }
@@ -586,18 +582,7 @@ function gotCode() {
           @hide="cards = []"
           @confirm="confirmReceived"
         />
-        <template v-if="order.manual_delivery?.attachment && attachmentUrl">
-          <button
-            v-if="order.manual_delivery.attachment.kind === 'image'"
-            type="button"
-            class="att-img"
-            :aria-label="t('order.openAttachment')"
-            @click="previewAttachment(attachmentUrl)"
-          >
-            <img :src="attachmentUrl" :alt="t('order.attachment')" loading="lazy" />
-          </button>
-          <a v-else :href="attachmentUrl" target="_blank" rel="noopener noreferrer">{{ t('order.openAttachment') }}</a>
-        </template>
+        <DeliveryFiles v-if="order.manual_delivery" :delivery="order.manual_delivery" />
       </section>
 
       <section v-if="serviceInfo" class="section card pad">
@@ -807,22 +792,6 @@ function gotCode() {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
   margin: 0 0 10px;
-}
-.att-img {
-  padding: 0;
-  border: 0;
-  background: var(--c-fill);
-  border-radius: 10px;
-  overflow: hidden;
-  width: 160px;
-  aspect-ratio: 1 / 1;
-  cursor: zoom-in;
-}
-.att-img img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
-  display: block;
 }
 .link-btn {
   border: 0;

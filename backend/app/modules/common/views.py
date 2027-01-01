@@ -113,6 +113,8 @@ def product_summary(
         "preorder": preorder_svc.public_view(p, lang),
         # ADR-063: the only channels this item can be paid with (None = any the shop offers)
         "pay_channels": p.pay_channels,
+        # ADR-093: the price is all the buyer pays, no channel fee is added
+        "final_price": p.final_price,
     }
 
 
@@ -213,6 +215,8 @@ def admin_product_view(p: Product, stock: int | None) -> dict[str, Any]:
         "archived_at": iso(p.archived_at),
         "preorder": p.preorder,
         "pay_channels": p.pay_channels,  # None = every enabled channel (ADR-063)
+        "unlisted": p.unlisted,  # ADR-093: only reachable with its link
+        "final_price": p.final_price,
     }
 
 
@@ -260,7 +264,7 @@ def order_view(
     o: Order,
     *,
     viewer_is_owner: bool,
-    attachment: Attachment | None = None,
+    manual: dict[str, Any] | None = None,
     product: Product | None = None,
     ticket: dict[str, Any] | None = None,
     lang: str = "en",
@@ -272,7 +276,6 @@ def order_view(
     channel_totals: dict[str, dict[str, Any]] | None = None,
     refund_reference: str | None = None,
 ) -> dict[str, Any]:
-    manual = None
     eta = deadline = None
     if o.delivery_mode == "manual":  # the manual-delivery promise (review-v5 §11)
         # a pre-order promises its window's end (snapshot at purchase, U10)
@@ -283,8 +286,6 @@ def order_view(
         )
         if o.paid_at is not None:
             deadline = iso(o.paid_at + timedelta(hours=eta))
-    if o.delivery_mode == "manual" and (o.manual_delivery_text or attachment is not None):
-        manual = {"text": o.manual_delivery_text, "attachment": attachment_view(attachment)}
     return {
         "id": str(o.id),
         "order_no": o.order_no,

@@ -102,7 +102,7 @@ async def quote_cart(
         for p in await db.scalars(
             select(Product).where(Product.id.in_(ids), Product.tenant_id == tenant_id)
         )
-        if pricer is None or not pricer.is_hidden(p.id)  # hidden on this storefront
+        if pricer is None or not pricer.hides(p)  # not offered on this storefront
     }
     stock = await product_stock(db, products.values())
     vrows = await variants_svc.variants_for(db, tenant_id, products.keys(), include_archived=True)
@@ -211,6 +211,7 @@ async def quote_cart(
                 "preorder": preorder_svc.public_view(p, lang),
                 # ADR-063: the payment channels this item may be paid with (None = any enabled)
                 "pay_channels": list(p.pay_channels) if p.pay_channels else None,
+                "final_price": p.final_price,  # ADR-093: no payment fee on this line
             }
         )
     # ADR-063: only channels every available line allows; none in common = check out separately
@@ -219,7 +220,7 @@ async def quote_cart(
     fallback = bool(channel) and cfg.id != channel  # requested channel is off: flagged
     promo: dict[str, Any] | None = None
     alloc = [0] * len(avail)
-    free = [False] * len(avail)  # ADR-092: lines a fee-free code covers
+    free = [p.final_price for _i, p, _s in avail]  # ADR-092/093: lines without a channel fee
     if promo_code and promo_code.strip():
         try:
             require_feature(ts, "promo_codes")
@@ -232,12 +233,12 @@ async def quote_cart(
                 tenant_id=tenant_id,
                 user=user,
                 code=promo_code,
-                lines=[PromoLine(p.id, p.category, sub) for _i, p, sub in avail],
+                lines=[PromoLine(p.id, p.category, sub, p.final_price) for _i, p, sub in avail],
                 currency=currency,
                 lock=False,
             )
             alloc = ev.allocation
-            free = [ev.no_fee and e for e in ev.eligible]
+            free = [f or (ev.no_fee and e) for f, e in zip(free, ev.eligible, strict=True)]
             promo = {
                 "code": ev.promo.code,
                 "discount_minor": ev.discount_minor,
@@ -398,7 +399,7 @@ async def create_checkout(
                 Product.status == "active",
             )
         )
-        if pricer is None or not pricer.is_hidden(p.id)
+        if pricer is None or not pricer.hides(p)
     }
     if len(products) != len(ids):
         raise NotFound("Product not found")
@@ -474,7 +475,7 @@ async def create_checkout(
     currency = next(iter(products.values())).currency
     ev = None
     discounts = [0] * len(items)
-    free = [False] * len(items)
+    free = [products[i.product_id].final_price for i in items]
     if promo_code and promo_code.strip():
         require_feature(ts, "promo_codes")
         if storefront is not None:  # v5: no promo on reseller storefronts
@@ -485,14 +486,14 @@ async def create_checkout(
             user=buyer,
             code=promo_code,
             lines=[
-                PromoLine(products[i.product_id].id, products[i.product_id].category, sub)
-                for i, sub in zip(items, subs, strict=True)
+                PromoLine(p.id, p.category, sub, p.final_price)
+                for p, sub in zip([products[i.product_id] for i in items], subs, strict=True)
             ],
             currency=currency,
             lock=True,  # promo row FOR UPDATE until commit
         )
         discounts = ev.allocation  # sums to ev.discount_minor, each < its line subtotal
-        free = [ev.no_fee and e for e in ev.eligible]
+        free = [f or (ev.no_fee and e) for f, e in zip(free, ev.eligible, strict=True)]
     # fee per order on (subtotal - discount); the checkout amount is the sum of the orders
     total = sum(
         split_amount(sub, rate_for(cfg.permille, f), disc, cfg.whole)[1]

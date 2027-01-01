@@ -6,10 +6,12 @@ import { CATALOG_SORTS, copyText, formatDateTime, formatMoney, isApiError, type 
 import { ProductThumb } from '@24goods/shared/ui'
 import { api, apiV5 } from '../api'
 import type { AdminProductV5 as AdminProduct, BulkAction, ProductPrefill } from '../api-v5'
+import CustomServiceDialog from '../components/CustomServiceDialog.vue'
 import ImportDialog from '../components/ImportDialog.vue'
 import ProductDialog from '../components/ProductDialog.vue'
 import { usePaged } from '../composables/usePaged'
 import { moved, useRowReorder } from '../composables/useRowReorder'
+import { buyLink } from '../lib/customService'
 import { marginMinor, yuanToMinor } from '../lib/money'
 import { useAuthStore } from '../stores/auth'
 import { confirmBox, toastError, toastOk } from '../ui'
@@ -23,6 +25,7 @@ const dialog = ref(false)
 const editing = ref<AdminProduct | null>(null)
 const prefill = ref<ProductPrefill | null>(null)
 const importOpen = ref(false)
+const customOpen = ref(false)
 const selected = ref<AdminProduct[]>([])
 const catDialog = ref(false)
 const bulkCat = ref('')
@@ -100,7 +103,7 @@ const isArchived = (p: AdminProduct) => p.status === 'archived'
 const bulkOn = computed(() => auth.isAdmin && selected.value.length > 0)
 
 async function copyLink(p: AdminProduct) {
-  if (await copyText(`${location.origin}/buy/${p.id}`)) toastOk(t('products.linkCopied'))
+  if (await copyText(buyLink(p.id))) toastOk(t('products.linkCopied'))
   else toastError(new Error('copy'))
 }
 function openNew() {
@@ -186,6 +189,7 @@ async function bulk(action: BulkAction, category?: string) {
           <el-option v-for="o in CATALOG_SORTS" :key="o" :value="o" :label="t('catalogOrder.defaultSortValue', { sort: t(`catalogOrder.sort.${o}`) })" />
         </el-select>
         <el-button :icon="Upload" @click="importOpen = true">{{ t('v5.products.import') }}</el-button>
+        <el-button @click="customOpen = true">{{ t('custom.new') }}</el-button>
         <el-button type="primary" :icon="Plus" @click="openNew">{{ t('products.new') }}</el-button>
       </div>
       <el-text v-else type="info" size="small">{{ t('products.readOnly') }}</el-text>
@@ -223,7 +227,7 @@ async function bulk(action: BulkAction, category?: string) {
             <div class="prod">
               <ProductThumb :src="row.cover" :title="titleOf(row as AdminProduct)" :size="44" :radius="6" class="thumb" />
               <div class="prod-text">
-                <div class="prod-title"><el-tag v-if="row.pinned" size="small" type="warning" class="vtag">{{ t('catalogOrder.pinned') }}</el-tag>{{ titleOf(row as AdminProduct) }}</div>
+                <div class="prod-title"><el-tag v-if="row.pinned" size="small" type="warning" class="vtag">{{ t('catalogOrder.pinned') }}</el-tag><el-tag v-if="row.unlisted" size="small" class="vtag">{{ t('custom.linkOnly') }}</el-tag>{{ titleOf(row as AdminProduct) }}</div>
                 <div class="muted small">{{ catName(row.category) }}</div>
               </div>
             </div>
@@ -232,6 +236,7 @@ async function bulk(action: BulkAction, category?: string) {
         <el-table-column :label="t('products.col.price')" width="120">
           <template #default="{ row }">
             <span class="price">{{ formatMoney(row.price, row.currency, locale) }}</span>
+            <el-tag v-if="row.final_price" size="small" type="success" class="vtag">{{ t('priceTerms.final') }}</el-tag>
             <el-tag v-if="row.variants?.some((v: { status: string }) => v.status === 'active')" size="small" type="info" class="vtag">{{ t('variants.count', row.variants.filter((v: { status: string }) => v.status === 'active').length) }}</el-tag>
           </template>
         </el-table-column>
@@ -284,6 +289,7 @@ async function bulk(action: BulkAction, category?: string) {
     </div>
 
     <ProductDialog v-model="dialog" :product="editing" :categories="categories" :prefill="prefill" :default-eta-hours="defaultEta" @saved="onSaved" />
+    <CustomServiceDialog v-model="customOpen" :categories="categories" @saved="onSaved" />
     <ImportDialog v-model="importOpen" @create="onImported" />
     <el-dialog v-model="catDialog" :title="t('v5.products.setCategory')" width="min(380px, 96vw)">
       <el-select v-model="bulkCat" filterable style="width: 100%" :placeholder="t('products.form.category')">

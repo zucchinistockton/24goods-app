@@ -211,6 +211,7 @@ FREE = {
     "v3": "create_article delete_article patch_article find_cards void_cards replace_card",
     "router": "put_agent_status upload_content_image assign close send_message unpin_conversation "
     "pin_conversation create_quote mark_read typing cancel deliver change_price release_hold "
+    "update_delivery after_sales_period "
     "requeue_delivery admin_resolve_signup create_product bulk_products delete_product "
     "patch_product assign_cards_to_variant import_cards upload_product_image restore_product "
     "create_variant delete_variant patch_variant admin_create admin_patch withdraw_quote "

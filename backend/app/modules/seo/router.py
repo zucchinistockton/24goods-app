@@ -11,6 +11,7 @@ import hashlib
 import re
 import time
 import uuid
+from dataclasses import replace
 from datetime import datetime
 from typing import Any
 from urllib.parse import urlparse
@@ -445,21 +446,23 @@ async def product(
     res: Resources = Depends(get_res),
 ) -> Response:
     ctx = await _ctx(request, db, tid, res)
-    view = None
+    view = row = None
     try:
         uid = uuid.UUID(pid)
     except ValueError:
         uid = None
     if uid is not None and str(uid) == pid.lower():
-        row = await db.scalar(
-            select(Product.category).where(
-                Product.id == uid,
-                Product.tenant_id == tid,
-                Product.status == "active",
-                sellable(),
+        row = (
+            await db.execute(
+                select(Product.category, Product.unlisted).where(
+                    Product.id == uid,
+                    Product.tenant_id == tid,
+                    Product.status == "active",
+                    sellable(),
+                )
             )
-        )
-        if row is not None and row not in await disabled_slugs(db, tid):
+        ).first()
+        if row is not None and row.category not in await disabled_slugs(db, tid):
             try:
                 view = await catalog.product_detail(db, ctx.lang, uid, tid, ctx.sf)
             except Exception:  # NotFound (hidden by the reseller) -> 404
@@ -523,6 +526,8 @@ async def product(
         ld=ld,
         body_html=body,
     )
+    if row is not None and row.unlisted:
+        doc = replace(doc, index=False)  # ADR-093: whoever has the link, and nobody else
     return await _page(ctx, res, doc)
 
 
@@ -621,7 +626,10 @@ async def sitemap(
     if ctx.indexable:
         hidden_cats = await disabled_slugs(db, tid)
         stmt = select(Product.id, Product.updated_at).where(
-            Product.tenant_id == tid, Product.status == "active", sellable()
+            Product.tenant_id == tid,
+            Product.status == "active",
+            Product.unlisted.is_(False),
+            sellable(),
         )
         if hidden_cats:
             stmt = stmt.where(Product.category.not_in(hidden_cats))

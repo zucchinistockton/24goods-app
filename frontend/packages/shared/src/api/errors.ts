@@ -50,6 +50,7 @@ export const API_ERROR_CODES = [
   'promo_not_applicable',
   // ADR-092: a code on an unpaid order; payment methods chosen by staff
   'promo_on_unpaid_order',
+  'delivery_empty',
   'promo_not_for_order',
   'promo_payment_open',
   'no_channel_left',

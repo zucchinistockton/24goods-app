@@ -20,7 +20,6 @@ from app.core.resources import Resources
 from app.core.scoped import get_scoped
 from app.core.settings_v5 import section
 from app.models import (
-    Attachment,
     AuditLog,
     CardStock,
     Checkout,
@@ -45,8 +44,9 @@ from app.modules.common.sitedefaults import delivery_deadlines, order_terms
 from app.modules.common.views import iso
 from app.modules.content.site import tenant_settings
 from app.modules.orders import cancel as cancel_svc
-from app.modules.orders import halfcheck, paychannels
+from app.modules.orders import deliveries, halfcheck, paychannels
 from app.modules.orders.events import add_event, snapshot
+from app.modules.orders.schemas import AfterSalesPeriodIn
 from app.modules.orders.service import (
     available_stock,
     broadcast_order,
@@ -322,20 +322,17 @@ async def deliver_manual(
     db: AsyncSession,
     order_id: uuid.UUID,
     text: str,
-    attachment_id: uuid.UUID | None,
+    file_ids: list[uuid.UUID],
     agent: User,
     ip: str | None,
+    after_sales: AfterSalesPeriodIn | None = None,
 ) -> tuple[Order, Message | None]:
+    """Hand over a paid manual order. ``after_sales``: the period staff chose for it; without one
+    the order keeps the period it was sold with."""
     order = await lock_order(db, order_id, agent.tenant_id)
     if order.delivery_mode != "manual" or order.status != "paid":
         raise InvalidState("Only paid manual orders can be delivered")
-    if attachment_id is not None:
-        att = await get_scoped(db, Attachment, attachment_id, agent.tenant_id)
-        # Only a file the acting staff member uploaded: never a buyer's private chat upload
-        # (that would hand it to another buyer through the order), not even for admins.
-        if att is None or att.owner_id != agent.id or att.purpose not in ("chat", "delivery"):
-            raise NotFound("Attachment not found")
-        att.purpose = "delivery"
+    files = await deliveries.take_files(db, order, file_ids, agent)
     before = snapshot(order)
     now = datetime.now(timezone.utc)
     product = (
@@ -351,12 +348,15 @@ async def deliver_manual(
         product_months=t_months,
         tenant_settings=await tenant_settings(db, order.tenant_id),
     )
+    if after_sales is not None:
+        until = deliveries.period_end(now, after_sales.hours, after_sales.months)
+    await deliveries.add_version(db, order, text, files, agent, at=now)
+    if after_sales is not None:
+        deliveries.remember_period(order, after_sales.hours, after_sales.months)
     order.status = "delivered"
     order.delivered_at = now
     order.after_sales_until = until
     order.auto_confirm_at = confirm_at
-    order.manual_delivery_text = text.strip()
-    order.manual_delivery_attachment_id = attachment_id
     order.version += 1
     await add_event(db, order, "paid", "delivered", actor_id=agent.id, reason="manual_delivery")
     await audit(
@@ -369,7 +369,11 @@ async def deliver_manual(
         before=before,
         after=snapshot(order),
         ip=ip,
-        detail={"mode": "manual"},
+        detail={
+            "mode": "manual",
+            "files": len(files),
+            **({"after_sales": after_sales.model_dump()} if after_sales else {}),
+        },
     )
     msg = await post_system(
         db,

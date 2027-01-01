@@ -4,7 +4,7 @@ import re
 import uuid
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.core.pow import PowIn
 from app.core.textlen import at_least
@@ -80,9 +80,31 @@ class PromoCodeIn(BaseModel):
     turnstile_token: str | None = Field(None, max_length=2048)
 
 
-class DeliverIn(BaseModel):
-    text: str = Field(min_length=1, max_length=5000)
-    attachment_id: uuid.UUID | None = None
+class AfterSalesPeriodIn(BaseModel):
+    """Hours (0 = no after-sales service) or months, counted from the delivery."""
+
+    hours: int | None = Field(None, ge=0, le=8760)
+    months: int | None = Field(None, ge=1, le=12)
+
+    @model_validator(mode="after")
+    def _one(self) -> AfterSalesPeriodIn:
+        if (self.hours is None) == (self.months is None):
+            raise ValueError("set either hours or months")
+        return self
+
+
+class DeliveryIn(BaseModel):
+    text: str = Field("", max_length=5000)
+    attachment_ids: list[uuid.UUID] = Field(default_factory=list, max_length=10)
+
+
+class DeliverIn(DeliveryIn):
+    attachment_id: uuid.UUID | None = None  # clients before ADR-093 send one file
+    after_sales: AfterSalesPeriodIn | None = None  # null = as sold
+
+    def files(self) -> list[uuid.UUID]:
+        one = [self.attachment_id] if self.attachment_id else []
+        return [*one, *self.attachment_ids]
 
 
 class CancelIn(BaseModel):

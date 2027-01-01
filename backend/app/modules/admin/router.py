@@ -48,10 +48,13 @@ from app.modules.chat.schemas import AssignIn, MessageIn, QuoteIn, ReadIn
 from app.modules.common.views import file_url
 from app.modules.inventory import service as inventory
 from app.modules.orders import admin as order_admin
+from app.modules.orders import deliveries
 from app.modules.orders import support_session as support_svc
 from app.modules.orders.schemas import (
+    AfterSalesPeriodIn,
     CancelIn,
     DeliverIn,
+    DeliveryIn,
     PriceIn,
     ReleaseHoldIn,
     SupportSessionRevealIn,
@@ -425,9 +428,41 @@ async def deliver(
     res: Resources = Depends(get_res),
 ) -> dict:
     order, msg = await order_admin.deliver_manual(
-        db, order_id, body.text, body.attachment_id, staff, client_ip(request)
+        db, order_id, body.text, body.files(), staff, client_ip(request), body.after_sales
     )
     return await _order_reply(res, db, order, msg)
+
+
+@router.put("/orders/{order_id}/delivery")
+async def update_delivery(
+    order_id: uuid.UUID,
+    body: DeliveryIn,
+    request: Request,
+    staff: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+    res: Resources = Depends(get_res),
+) -> dict:
+    """ADR-093: change what was delivered; the earlier versions are kept."""
+    order = await order_admin.lock_order(db, order_id, staff.tenant_id)
+    msg = await deliveries.update(
+        db, order, body.text, body.attachment_ids, staff, client_ip(request)
+    )
+    return await _order_reply(res, db, order, msg)
+
+
+@router.put("/orders/{order_id}/after-sales-period")
+async def after_sales_period(
+    order_id: uuid.UUID,
+    body: AfterSalesPeriodIn,
+    request: Request,
+    staff: User = Depends(require_staff),
+    db: AsyncSession = Depends(get_db),
+    res: Resources = Depends(get_res),
+) -> dict:
+    """ADR-093: the after-sales period of one delivered order, counted from its delivery."""
+    order = await order_admin.lock_order(db, order_id, staff.tenant_id)
+    await deliveries.set_period(db, order, body.hours, body.months, staff, client_ip(request))
+    return await _order_reply(res, db, order, None)
 
 
 @router.post("/orders/{order_id}/requeue-delivery")

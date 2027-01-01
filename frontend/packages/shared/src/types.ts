@@ -106,6 +106,8 @@ export interface ProductSummary {
   variant_options?: boolean
   /** issue #27: a half-price plan is sold here (check eligibility before paying). */
   half_price?: boolean
+  /** ADR-093: the price is everything the buyer pays (no payment fee on top). */
+  final_price?: boolean
   /** ADR-063: the only payment channels this item can be paid with; null = any the shop offers. */
   pay_channels?: string[] | null
 }
@@ -152,6 +154,8 @@ export interface AdminProduct
   created_at: string
   /** v5.2 manual-delivery stock; null = unlimited */
   manual_stock?: number | null
+  /** ADR-093: opened by its link only, in no list */
+  unlisted?: boolean
   /** v11 W1: every variant, archived included (staff only). */
   variants?: AdminVariant[]
 }
@@ -213,6 +217,24 @@ export interface BuyerInputAdmin {
   placeholder_i18n: Partial<I18nText>
 }
 
+/** ADR-093: one version of what staff delivered by hand. */
+export interface DeliveryVersion {
+  version: number
+  text: string | null
+  files: Attachment[]
+  created_at: string
+}
+export interface ManualDelivery {
+  text: string | null
+  /** the first file (older clients) */
+  attachment: Attachment | null
+  files?: Attachment[]
+  version?: number
+  /** set once the delivery was changed after the first version */
+  updated_at?: string | null
+  /** earlier versions, newest first (a single order only) */
+  history?: DeliveryVersion[]
+}
 export interface Attachment {
   id: string
   url: string
@@ -380,7 +402,7 @@ export interface Order {
   delivered_at: string | null
   expires_at: string | null
   version: number
-  manual_delivery: { text: string | null; attachment: Attachment | null } | null
+  manual_delivery: ManualDelivery | null
   /** auto_card && delivered/completed && owner */
   can_reveal: boolean
   // ---- v3 (review-v3 §12) — optional so older payloads still type-check ----
@@ -517,6 +539,8 @@ export interface CartQuoteLine {
   delivery_eta_hours?: number | null
   /** U10: pre-order line (the buyer confirms the window at checkout). */
   preorder?: PreorderWindow | null
+  /** ADR-093: no payment fee on this line */
+  final_price?: boolean
   /** ADR-063: the only payment channels this line can be paid with; null = any. */
   pay_channels?: string[] | null
 }
@@ -607,7 +631,7 @@ export interface LookupOrder {
   created_at: string
   paid_at: string | null
   delivered_at: string | null
-  manual_delivery?: { text: string | null; attachment: Attachment | null } | null
+  manual_delivery?: ManualDelivery | null
   can_reveal?: boolean
   after_sales_until?: string | null
   auto_confirm_at?: string | null

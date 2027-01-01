@@ -58,6 +58,10 @@ class Product(Base):
     preorder: Mapped[dict[str, Any] | None] = mapped_column(JSONB(none_as_null=True))
     # payment channels this product may be paid with (ADR-063); NULL = every enabled channel
     pay_channels: Mapped[list[str] | None] = mapped_column(ARRAY(Text))
+    # ADR-093: in no list, search or sitemap; whoever has the link can open and buy it
+    unlisted: Mapped[bool] = mapped_column(default=False, server_default="false")
+    # the price is all the buyer pays: its orders carry no channel fee (ADR-092)
+    final_price: Mapped[bool] = mapped_column(default=False, server_default="false")
     created_by: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id"))
     created_at: Mapped[datetime] = created_at()
     updated_at: Mapped[datetime] = updated_at()
