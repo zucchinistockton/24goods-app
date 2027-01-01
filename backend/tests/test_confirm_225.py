@@ -206,6 +206,7 @@ FREE = {
     "settings": "email_test telegram_test",
     "sms": "put_config",
     "suppliers": "probe_supplier reset_breaker",
+    "supply": "make_main",  # only the order of sources that are already enabled, like sort_sources
     "tokens": "revoke_token",
     "v3": "create_article delete_article patch_article find_cards void_cards replace_card",
     "router": "put_agent_status upload_content_image assign close send_message unpin_conversation "

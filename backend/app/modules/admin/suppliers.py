@@ -45,7 +45,9 @@ from app.suppliers.smspool import webhook as pool_hook
 
 router = APIRouter(prefix="/admin/suppliers", tags=["admin"])
 
-Adapter = Literal["zovocard", "zzshu", "vmcardio", "herosms", "smspool", "mock", "manual"]
+Adapter = Literal[
+    "zovocard", "zzshu", "vmcardio", "herosms", "smspool", "avanfinity", "mock", "manual"
+]
 Env = Literal["sandbox", "production"]
 AMOUNT_RE = r"^[0-9]{1,9}(\.[0-9]{1,2})?$"
 DEV_ENVS = ("dev", "test")
@@ -129,7 +131,7 @@ async def platform_admin(
 
 
 def _adapters(res: Resources) -> list[str]:
-    base = ["zovocard", "zzshu", "vmcardio", "smspool", "herosms", "manual"]
+    base = ["zovocard", "zzshu", "vmcardio", "smspool", "avanfinity", "herosms", "manual"]
     return [*base, "mock"] if res.settings.env in DEV_ENVS else base
 
 

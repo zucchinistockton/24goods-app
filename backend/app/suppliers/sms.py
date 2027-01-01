@@ -1,4 +1,4 @@
-"""What the SMS engine needs from a provider of one-time phone numbers (ADR-057, ADR-088).
+"""What the SMS engine needs from a provider of one-time phone numbers (ADR-057, ADR-088, ADR-090).
 
 The engine (``app.procurement.sms``) talks to every provider through :class:`SmsClient` and acts on
 a small set of error codes: ``NO_NUMBERS``, ``NO_BALANCE``, ``BAD_KEY``, ``EARLY_CANCEL_DENIED``,
@@ -29,7 +29,7 @@ from app.suppliers.base import (
     WebhookRejected,
 )
 
-SMS_ADAPTERS: tuple[str, ...] = ("smspool", "herosms")
+SMS_ADAPTERS: tuple[str, ...] = ("smspool", "avanfinity", "herosms")
 NOT_A_JOB = "sms_not_a_job"
 
 
@@ -45,6 +45,16 @@ def money(v: Any) -> Decimal | None:
     except (InvalidOperation, ValueError):
         return None
     return d if d.is_finite() and d >= 0 else None
+
+
+def iso_time(v: Any) -> datetime | None:
+    if not isinstance(v, str) or not v:
+        return None
+    try:
+        dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 @dataclass(frozen=True)
@@ -110,6 +120,12 @@ class SmsSupplier:
 
     async def aclose(self) -> None:
         await self.client.aclose()
+
+    async def strays(self, older_than_s: float) -> list[str]:
+        """Numbers this key rented at least that long ago that could still be given back. The
+        engine gives back the ones no order knows. Nothing by default: an account may also be used
+        by hand, and a number rented there is not ours to cancel."""
+        return []
 
     async def probe(self) -> ProbeReport:
         now = datetime.now(timezone.utc)

@@ -64,6 +64,8 @@ PUSH_POLL_S = 15.0  # safety net behind a working webhook
 PUSH_TRUST_S = 24 * 3600
 PUSH_RETRY_S = (0, 1, 2, 4)
 STREAK_TTL_S = 6 * 3600
+NO_MONEY = ("NO_BALANCE", "DEPOSIT_REQUIRED")
+STRAY_AFTER_S = 300.0  # longer than any purchase takes until its attempt is stored
 
 
 class SmsRefused(Exception):
@@ -488,7 +490,7 @@ async def next_number(ctx: ProcurementContext, tenant_id: uuid.UUID, order_id: u
                         # It counts as an attempt, so repeats stay bounded by max_attempts.
                         sess.attempts_used += 1
                         sess.version += 1
-                    if exc.outcome is not Outcome.UNAVAILABLE or exc.error_code == "NO_BALANCE":
+                    if exc.outcome is not Outcome.UNAVAILABLE or exc.error_code in NO_MONEY:
                         # not about this route: the other supplier may still have a number
                         silent.add(ref.id)
                         await _set_flag(ctx, DOWN.format(supplier=ref.id), DOWN_S)
@@ -924,6 +926,48 @@ async def expire_sessions(ctx: ProcurementContext) -> int:
     return n
 
 
+async def release_strays(ctx: ProcurementContext) -> int:
+    """Give back numbers that were rented but belong to no order: the supplier assigned them after
+    the purchase had been given up (ADR-090). Returns how many were given back."""
+    async with tenant_session(ctx.maker, None) as db:
+        rows = (
+            await db.execute(
+                select(SmsProduct.tenant_id, SmsProduct.supplier_id, SmsProduct.backup_supplier_id)
+            )
+        ).all()
+    n = 0
+    for tid, supplier_id in sorted({(t, s) for t, *ids in rows for s in ids if s}):
+        async with tenant_session(ctx.maker, tid) as db:
+            ref = await _supplier_ref(db, supplier_id)
+        sup = _client(ctx, ref) if ref is not None else None
+        if sup is None:
+            continue
+        try:
+            found = await sup.strays(STRAY_AFTER_S)
+            if not found:
+                continue
+            async with tenant_session(ctx.maker, tid) as db:
+                known = set(
+                    await db.scalars(
+                        select(SmsAttempt.upstream_id).where(
+                            SmsAttempt.tenant_id == tid,
+                            SmsAttempt.supplier_id == supplier_id,
+                            SmsAttempt.upstream_id.in_(found),
+                        )
+                    )
+                )
+            for ext in found:
+                if ext not in known:
+                    await sup.client.cancel(ext)
+                    n += 1
+                    log.warning("sms number without an order given back supplier=%s", ref.code)
+        except SmsError as exc:  # next pass
+            log.info("sms strays not released: %s", clean_detail(exc.reason))
+        finally:
+            await sup.aclose()
+    return n
+
+
 # --------------------------------------------------------------------------- availability
 async def refresh_products(ctx: ProcurementContext) -> int:
     async with tenant_session(ctx.maker, None) as db:
@@ -1087,6 +1131,10 @@ async def run_sms_loop(ctx: ProcurementContext, stop: asyncio.Event) -> None:
                 await refresh_products(ctx)
             except Exception as exc:
                 log.error("sms availability pass failed: %s", type(exc).__name__)
+            try:
+                await release_strays(ctx)
+            except Exception as exc:
+                log.error("sms stray pass failed: %s", type(exc).__name__)
         try:
             await asyncio.wait_for(stop.wait(), FAST_POLL_S if still else IDLE_POLL_S)
         except asyncio.TimeoutError:

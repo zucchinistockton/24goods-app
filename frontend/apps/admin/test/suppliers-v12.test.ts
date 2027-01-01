@@ -8,6 +8,7 @@ describe('supplier code rule (mirrors the server)', () => {
     expect(supplierCodeOk('acme', 'zovocard')).toBe(false)
     expect(supplierCodeOk('smspool', 'smspool')).toBe(true)
     expect(supplierCodeOk('pool', 'smspool')).toBe(false)
+    expect(supplierCodeOk('avanfinity', 'avanfinity')).toBe(true)
     expect(supplierCodeOk('zovocardx', 'zovocard')).toBe(false)
   })
   it('never accepts a _sandbox suffix or a malformed code', () => {

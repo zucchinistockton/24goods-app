@@ -16,14 +16,13 @@ import json
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Any
 
 import httpx
 
 from app.suppliers.base import Outcome, clean_detail
-from app.suppliers.sms import Activation, Look, SmsError, money
+from app.suppliers.sms import Activation, Look, SmsError, iso_time, money
 from app.suppliers.zovocard.client import ProductionWriteBlocked
 
 log = logging.getLogger("app.suppliers.herosms")
@@ -32,16 +31,6 @@ PRODUCTION_BASE_URL = "https://hero-sms.com"
 MAX_BODY = 1024 * 1024
 PAGE = 25  # the API's maximum page size
 _CODE_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,40}$")
-
-
-def _ts(v: Any) -> datetime | None:
-    if not isinstance(v, str) or not v:
-        return None
-    try:
-        dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
 def parse_activation(item: dict[str, Any]) -> Activation | None:
@@ -68,7 +57,7 @@ def parse_activation(item: dict[str, Any]) -> Activation | None:
         operator=clean_detail(item.get("operator") or "", 48) if item.get("operator") else "",
         price=money(item.get("price") if item.get("price") is not None else item.get("cost")),
         status=status if isinstance(status, int) else None,
-        expires_at=_ts(item.get("expiredAt")),
+        expires_at=iso_time(item.get("expiredAt")),
         codes=tuple(codes),
         otp_total=otp_total,
     )

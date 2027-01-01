@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 
 import httpx
 
+from app.suppliers.avanfinity import PRODUCTION_BASE_URL as AVANFINITY_BASE_URL
+from app.suppliers.avanfinity import AvanfinityClient, AvanfinityConfig, AvanfinitySupplier
 from app.suppliers.base import SUPPLIER_CODE_RE, SUPPLIER_ENVS, Supplier, supplier_code_problem
 from app.suppliers.herosms import PRODUCTION_BASE_URL as HEROSMS_BASE_URL
 from app.suppliers.herosms import HeroSmsClient, HeroSmsConfig, HeroSmsSupplier
@@ -47,6 +49,7 @@ ADAPTERS: tuple[str, ...] = (
     "vmcardio",
     "herosms",
     "smspool",
+    "avanfinity",
     "mock",
     "manual",
 )
@@ -142,6 +145,8 @@ def build_supplier(
         return _build_herosms(code, env, environ, app_env, allow_production_writes, http=http)
     if adapter == "smspool":
         return _build_smspool(code, env, environ, app_env, allow_production_writes, http=http)
+    if adapter == "avanfinity":
+        return _build_avanfinity(code, env, environ, app_env, allow_production_writes, http=http)
     if adapter == "vmcardio":
         return _build_vmcardio(code, env, environ, app_env, allow_production_writes, http=http)
     if adapter == "zzshu":
@@ -205,6 +210,32 @@ def _build_smspool(
         allow_production_writes=allow_production_writes,
     )
     return SmsPoolSupplier(code, SmsPoolClient(cfg, http=http))
+
+
+def _build_avanfinity(
+    code: str,
+    env: str,
+    environ: Mapping[str, str],
+    app_env: str,
+    allow_production_writes: bool,
+    *,
+    http: httpx.AsyncClient | None,
+) -> Supplier:
+    """``AVANFINITY_APP_ID`` / ``AVANFINITY_APP_SECRET`` / ``AVANFINITY_BASE_URL`` (ADR-090). No
+    sandbox either."""
+    sec = load_secrets(code, env, environ, default_base=AVANFINITY_BASE_URL)
+    if not sec.app_id:
+        raise SupplierConfigError(f"{code.upper()}_APP_ID is not set")
+    if not sec.base_url.startswith("https://") and app_env not in DEV_ENVS:
+        raise SupplierConfigError("supplier base URL must be https:// outside dev/test")
+    cfg = AvanfinityConfig(
+        base_url=sec.base_url,
+        app_id=sec.app_id,
+        app_secret=sec.app_secret,
+        env=env,
+        allow_production_writes=allow_production_writes,
+    )
+    return AvanfinitySupplier(code, AvanfinityClient(cfg, http=http))
 
 
 def _build_vmcardio(

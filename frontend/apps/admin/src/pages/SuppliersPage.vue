@@ -17,6 +17,7 @@ import {
 } from '../api-suppliers'
 import { confirmBox, toastError, toastOk } from '../ui'
 import SupplierWebhookDialog from '../components/SupplierWebhookDialog.vue'
+import SupplyPanel from '../components/SupplyPanel.vue'
 
 const api = createSuppliersApi(client)
 const { t, locale } = useI18n()
@@ -46,6 +47,7 @@ const needsPassword = computed(
   () => f.value.env === 'production' && (editing.value?.env !== 'production' || (f.value.enabled && !editing.value.enabled)),
 )
 
+const supply = ref<InstanceType<typeof SupplyPanel> | null>(null)
 const hookOpen = ref(false)
 const hookOf = ref<AdminSupplier | null>(null)
 function openHook(row: AdminSupplier) {
@@ -125,6 +127,7 @@ async function save() {
     toastOk(t('suppliers.saved'))
     dialog.value = false
     void load()
+    void supply.value?.load()
   } catch (e) {
     explain(e)
   } finally {
@@ -141,6 +144,7 @@ async function toggle(row: AdminSupplier, v: boolean) {
   }
   try {
     Object.assign(row, await api.update(row.id, { enabled: v }))
+    void supply.value?.load()
   } catch (e) {
     if (isApiError(e) && e.code === 'production_locked') ElMessage.warning({ message: t('suppliers.err.productionLocked'), grouping: true })
     else toastError(e)
@@ -240,6 +244,8 @@ const permLabel = (k: string) => (['direct', 'cards', 'cdk', 'manual'].includes(
         </el-table-column>
       </el-table>
     </div>
+
+    <SupplyPanel ref="supply" />
 
     <el-dialog v-model="dialog" :title="editing ? t('suppliers.edit') : t('suppliers.new')" width="min(560px, 96vw)" destroy-on-close>
       <el-form label-position="top" @submit.prevent="save">
