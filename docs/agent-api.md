@@ -6,7 +6,7 @@ with a **staff API token**. Spec: `docs/review-v5.2.md` section 5.
 ## Auth
 
 - Create a token in **Admin -> Settings -> API tokens** (admin only). Pick a name, the scopes it needs,
-  the addresses it is used from, and an expiry (default 90 days, max 365; 30 with `chat` or `orders:read`). From any
+  the addresses it is used from, and an expiry (default 90 days, max 365; 30 with `chat`, `orders:read` or `orders:place`). From any
   other address the token is refused and the staff are alerted. The token is shown **once**; only its SHA-256 is stored.
 - Format: `kst_` + 43 URL-safe characters. Send it as `Authorization: Bearer kst_...`.
 - Accepted only on `/api/v1/admin/*` and `POST /api/v1/uploads`. Everywhere else it is a 401.
@@ -34,6 +34,7 @@ H=(-H "Authorization: Bearer $KESIV_API_TOKEN")
 | `products:write` | create/update/bulk/archive/restore products (price, floor price, status, redeem link, stock, cost_minor, source_url), product images, import from URL / pasted text. Can change buyer-visible prices and links: grant with care |
 | `cards:import` | `POST /admin/products/{id}/cards/import` only. Card secrets are never returned (counts only); listing, finding, voiding or replacing cards is not available to tokens |
 | `orders:read` | `GET /admin/orders`, `GET /admin/orders/{id}` |
+| `orders:place` | `/admin/staff-orders*`: order a supplier-activated product for a customer. **Spends money at suppliers.** At most 30 days; 20 orders an hour, 60 a day |
 | `chat` | list conversations, read messages, send text/image as staff |
 | `uploads` | `POST /uploads` (images) and `POST /admin/content/images` |
 | `stats` | `GET /admin/stats` (dashboard numbers) |
@@ -120,3 +121,24 @@ curl -sS "${H[@]}" "$KESIV_BASE_URL/api/v1/admin/stats"
 ```
 
 A Claude Code skill for batch listing lives at `skills/24goods-admin/SKILL.md`.
+
+## Orders for a customer
+
+A customer paid outside the shop (or it is an own test): activate the product on the customer's account. ADR-095. Scope `orders:place`.
+
+```bash
+curl -sS "${H[@]}" "$KESIV_BASE_URL/api/v1/admin/staff-orders/products"        # options, prices, what each one needs
+# free check, buys nothing
+curl -sS "${H[@]}" -H 'Content-Type: application/json' "$KESIV_BASE_URL/api/v1/admin/staff-orders/check" \
+  -d '{"product_id": "...", "variant_id": "...", "account": "@name"}'
+# buy: 201 = placed now, 200 = this key already has its order
+curl -sS "${H[@]}" -H 'Content-Type: application/json' "$KESIV_BASE_URL/api/v1/admin/staff-orders" \
+  -d '{"product_id": "...", "variant_id": "...", "account": "@name", "key": "a-new-key-per-order", "received": "106.00", "method": "WeChat"}'
+curl -sS "${H[@]}" "$KESIV_BASE_URL/api/v1/admin/staff-orders/G0123456789ABCDEF"   # until "done" or "needs_staff"
+curl -sS "${H[@]}" "$KESIV_BASE_URL/api/v1/admin/staff-orders?days=30"             # results, times, cost, reasons
+```
+
+- `account`: a Telegram user name, or the whole session text. It is sealed at once and never returned. Send a long one from a file (`-d @file`).
+- `key` (8-64 characters): repeat a request that got no answer with the same key. A new key is a new purchase.
+- `received`: CNY, `"0"` for an own test or a gift; left out = the shop's price. `method`, `customer`, `note` are free text for staff.
+- `409 same_account_recently`: the same account and option within 24 hours; add `"again": true` if it is meant.

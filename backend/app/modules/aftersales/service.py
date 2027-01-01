@@ -471,7 +471,8 @@ async def refund_order(
         # a payment-anomaly manual_review order may never have been booked: never reverse
         # a posting that does not exist (would invent revenue)
         reverse_ledger = await _has_open_ledger(db, order)
-        if not reverse_ledger and (pay is None or pay.status != "succeeded"):
+        # (a staff order with the amount 0 has nothing to reverse, ADR-095)
+        if order.amount_minor and not reverse_ledger and (pay is None or pay.status != "succeeded"):
             raise InvalidState("No recorded payment for this order; cancel it instead")
         await release_manual_stock(db, order.tenant_id, [order])  # undelivered: stock goes back
     # an upstream order: its open procurement jobs end here (never sent -> failed; a job that may
@@ -489,7 +490,7 @@ async def refund_order(
         actor_id=staff.id,
         reason=f"{REFUND_PREFIX}{reference}"[:500],
     )
-    if reverse_ledger:
+    if reverse_ledger and order.amount_minor:
         await post_txn(
             db,
             tenant_id=order.tenant_id,

@@ -374,6 +374,7 @@ async def create_order(
     fee_waived: bool = False,
     price_agreed: bool = False,
     pay_channels: list[str] | None = None,
+    order_id: uuid.UUID | None = None,
 ) -> tuple[Order, Message | None]:
     """Create a pending order. ``amount_minor`` is the SUBTOTAL (storefront markup included):
     the promo discount is subtracted and the channel fee added here, server-side
@@ -469,6 +470,7 @@ async def create_order(
     order_no = new_order_no()
     code = accesscode.generate()
     order = Order(
+        **({"id": order_id} if order_id else {}),
         tenant_id=buyer.tenant_id,
         order_no=order_no,
         access_code_hash=accesscode.digest(settings.lookup_secret(), order_no, code),
@@ -577,7 +579,10 @@ async def buy_now(
     procurement: Any = None,
     share_session: bool = False,
     preorder_ack: bool = False,
+    order_id: uuid.UUID | None = None,
 ) -> tuple[Order, Message | None]:
+    """``order_id`` (staff orders only): the caller's own id, which also makes the order unique;
+    an open order is then never handed back instead."""
     started = time.monotonic()
     product = await get_active_product(db, product_id)
     if product.delivery_mode == "upstream_direct" and storefront is not None:
@@ -648,7 +653,9 @@ async def buy_now(
             int(await pays_difference(db, buyer.tenant_id)) if direct is not None else None,
         ],
     )
-    existing = await reuse.find(db, redis, reuse_key, buyer, list_unit)
+    existing = (
+        await reuse.find(db, redis, reuse_key, buyer, list_unit) if order_id is None else None
+    )
     if existing is not None and not await reuse.same_code(db, existing, promo_code):
         existing = None  # its code was changed on the order page since (ADR-092)
     if existing is not None and direct is not None and reuse.stale_check(existing):
@@ -785,11 +792,13 @@ async def buy_now(
         half_check_id=half_check_id,
         half_check_confirm=half_check_confirm,
         preorder_ack=preorder_ack,
+        order_id=order_id,
     )
     if ev is not None:
         await promo_svc.reserve(db, ev, buyer, order_id=order.id, ip=ip)
     await db.commit()
-    await reuse.remember(redis, reuse_key, order, list_unit)
+    if order_id is None:
+        await reuse.remember(redis, reuse_key, order, list_unit)
     await precheck.forget(redis, check_key)
     # #191: where the time goes (the vendor pre-check dominates a direct order)
     log.info(

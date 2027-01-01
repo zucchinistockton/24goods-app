@@ -236,6 +236,7 @@ export default {
     notReceived: 'Not received yet? Tell us',
     notReceivedWait: 'You can report a missing delivery after {time}.',
     channels: {
+      offline: 'Paid outside the shop',
       zpay_alipay: 'Alipay',
       usdt_arbitrum: 'USDT (Arbitrum One)',
       usdt_xlayer: 'USDT (X Layer)',

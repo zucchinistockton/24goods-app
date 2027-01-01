@@ -377,6 +377,7 @@ export default {
       "products:write": "Products: create, edit, import, images (can change prices and buyer links)",
       "cards:import": "Card codes: import only (never read)",
       "orders:read": "Orders: read",
+      "orders:place": "Orders: place for a customer (spends money at suppliers)",
       chat: "Chat: list, read, reply",
       uploads: "Uploads: images",
       stats: "Dashboard numbers",

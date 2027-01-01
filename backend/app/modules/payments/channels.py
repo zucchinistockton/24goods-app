@@ -75,8 +75,13 @@ def is_usdt(channel: str | None) -> bool:
     return channel in USDT_CHANNELS
 
 
+OFFLINE = "offline"  # a staff order: the money was received outside the shop (ADR-095)
+
+
 def provider(channel: str | None) -> str:
-    """Ledger/gateway family of a channel: ``bepusdt`` or ``zpay``."""
+    """Ledger/gateway family of a channel: ``bepusdt``, ``zpay`` or ``offline``."""
+    if channel == OFFLINE:
+        return OFFLINE
     return "bepusdt" if is_usdt(channel) else "zpay"
 
 

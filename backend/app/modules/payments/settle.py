@@ -130,6 +130,8 @@ async def post_payment_ledger(
     """Payment ledger (see :func:`payment_lines`) plus the gateway cost entry (fees:zpay;
     self-hosted BEpusdt has no gateway fee)."""
     prov = provider(channel)
+    if order.amount_minor == 0:  # a staff order nobody paid for: nothing to book
+        return
     await post_txn(
         db,
         tenant_id=order.tenant_id,

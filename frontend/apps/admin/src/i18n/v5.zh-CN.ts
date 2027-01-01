@@ -377,6 +377,7 @@ export default {
       "products:write": "商品：创建、编辑、导入、图片（可修改价格和买家可见链接）",
       "cards:import": "卡密：仅导入（不可读取）",
       "orders:read": "订单：只读",
+      "orders:place": "订单：代客户下单（会在供应商处扣款）",
       chat: "聊天：列表、查看、回复",
       uploads: "上传：图片",
       stats: "仪表盘数据",

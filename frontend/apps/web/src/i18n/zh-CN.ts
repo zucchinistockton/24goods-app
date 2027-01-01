@@ -234,6 +234,7 @@ const zhCN: WebMessages = {
     notReceived: '还没收到？告诉我们',
     notReceivedWait: '{time} 之后可反馈未收到货。',
     channels: {
+      offline: '店外付款',
       zpay_alipay: '支付宝',
       usdt_arbitrum: 'USDT（Arbitrum One）',
       usdt_xlayer: 'USDT（X Layer）',

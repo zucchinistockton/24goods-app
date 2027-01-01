@@ -96,6 +96,7 @@ function open(row: AdminOrder) {
         </el-select>
         <el-select v-model="channel" clearable style="width: 170px" :placeholder="t('payChannel.filter')">
           <el-option v-for="c in CHANNELS" :key="c" :value="c" :label="t(`payChannel.${c}`)" />
+          <el-option value="offline" :label="t('payChannel.offline')" />
           <el-option value="none" :label="t('payChannel.none')" />
         </el-select>
         <el-checkbox v-model="overdue" border>{{ t('v5.orders.overdueFilter') }}</el-checkbox>

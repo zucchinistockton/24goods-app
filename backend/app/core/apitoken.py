@@ -34,13 +34,15 @@ SCOPES = (
     "products:write",
     "cards:import",
     "orders:read",
+    "orders:place",
     "chat",
     "uploads",
     "stats",
 )
 DEFAULT_TTL_DAYS = 90
 MAX_TTL_DAYS = 365
-PERSONAL_SCOPES = frozenset({"chat", "orders:read"})  # buyers' data: short-lived tokens only
+# buyers' data, or spending money at a supplier: short-lived tokens only
+PERSONAL_SCOPES = frozenset({"chat", "orders:read", "orders:place"})
 PERSONAL_TTL_DAYS = 30
 MAX_ALLOWED_IPS = 20
 RATE_PER_MIN = 600
