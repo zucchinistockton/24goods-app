@@ -720,9 +720,14 @@ FUNDS_INSUFFICIENT = "funds_insufficient"  # neither a card nor an allowed top-u
 NO_FUNDING_CARD = "no_funding_card"  # no ACTIVE card of ours may pay this product
 COST_UNKNOWN = "cost_unknown"  # the order's price cannot be worked out: never sent
 FUNDING_CAP_REACHED = "funding_cap_reached"  # the daily top-up cap is used up
+# ADR-098: the range of the card that failed this order is out and no other one can pay
+NO_OTHER_RANGE = "no_other_range"
 MANUAL_NOW = frozenset(
-    {FUNDS_INSUFFICIENT, NO_FUNDING_CARD, COST_UNKNOWN, FUNDING_CAP_REACHED, "topup_below_min"}
-)
+    {
+        FUNDS_INSUFFICIENT, NO_FUNDING_CARD, COST_UNKNOWN, FUNDING_CAP_REACHED, NO_OTHER_RANGE,
+        "topup_below_min",
+    }
+)  # fmt: skip
 
 
 def picked_topup(params: Mapping[str, Any]) -> tuple[Decimal, str] | None:

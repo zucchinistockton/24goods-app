@@ -1,7 +1,7 @@
 """Card pool, card rules, usage reset and the decline monitor (issue #29 part 2, review-v12 §21.8).
 
-* ``GET /admin/procurement/cards/{suppliers,pool,schedule}``: staff, read only. The vendor is read
-  by the procurement process (the API holds no vendor keys); our own counts come from
+* ``GET /admin/procurement/cards/{suppliers,pool,ranges,schedule}``: staff, read only. The vendor
+  is read by the procurement process (the API holds no vendor keys); our own counts come from
   ``procurement_jobs`` (last 30 days, tenant-filtered). No card number is ever returned: a card is
   an id, a last-four and a status.
 * ``GET/PUT /admin/procurement/cards/rules``: administrators of the platform tenant. Ranges are
@@ -169,6 +169,22 @@ async def pool(
         "cards": cards,
         "ours_30d": risk.view(total[1], total[0], total[2], th),
     }
+
+
+@router.get("/ranges")
+async def ranges(
+    staff: User = Depends(platform_staff),
+    db: AsyncSession = Depends(get_db),
+    res: Resources = Depends(get_res),
+    supplier_id: uuid.UUID | None = None,
+) -> dict:
+    """ADR-098: each card range, whether the supplier offers it, its results and its state."""
+    await enforce(res.redis, "procurement:cards", str(staff.id), 30, 600)
+    tid = staff.tenant_id
+    await db.rollback()
+    return await _ask(
+        res, "/internal/cards/ranges", {"tenant_id": str(tid), "supplier_id": _sid(supplier_id)}
+    )
 
 
 @router.get("/schedule")

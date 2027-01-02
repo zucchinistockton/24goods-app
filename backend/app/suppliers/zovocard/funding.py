@@ -14,9 +14,10 @@ pays, and how much must move onto it first":
 * :func:`plan_cards` - the cards that can pay, best first, each with the top-up it needs
   (``0`` = pays as is). Order: no money moves > the card that paid last > the owner's BIN
   priority > the lowest minimum top-up > the largest balance.
-* :func:`pick_open_product` (ADR-049) - when no card can pay: which card product to open (the
-  owner's BIN priority, then the smallest first load) and its first load (the order's need in
-  whole dollars, at least the product minimum), if the wallet and the daily cap allow it.
+* :func:`pick_open_product` (ADR-049) - when no card can pay: which card product to open
+  (:func:`open_rank`, ADR-098: the owner's list and how each range did lately) and its first load
+  (the order's need in whole dollars, at least the product minimum), if the wallet and the daily cap
+  allow it.
 * :func:`sweep_amount` (ADR-049) - what a card whose uses are spent can move back to the wallet.
 
 Nothing here performs I/O.
@@ -31,6 +32,7 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any
 
 from app.suppliers.base import FundingPolicy
+from app.suppliers.zovocard.ranges import RangeBook
 
 # our FX rate and the vendor's can differ: a non-USD price is budgeted 3 % high
 FX_MARGIN = Decimal("0.03")
@@ -186,7 +188,7 @@ def _bin_rank(bin6: str, priority: Sequence[str]) -> int:
     return len(priority)
 
 
-def _in(bin6: str, ranges: Sequence[str]) -> bool:
+def in_ranges(bin6: str, ranges: Sequence[str]) -> bool:
     return _bin_rank(bin6, ranges) < len(ranges)
 
 
@@ -197,7 +199,20 @@ def other_products(bin6: str, product: str, pol: FundingPolicy) -> bool:
     and no card of the right range was opened."""
     others = [b for key, bins in pol.product_bins.items() if key != product for b in bins]
     mine = (*pol.product_bins.get(product, ()), *pol.bin_priority)
-    return _in(bin6, others) and not _in(bin6, mine)
+    return in_ranges(bin6, others) and not in_ranges(bin6, mine)
+
+
+def range_ok(
+    bin6: str, product: str, pol: FundingPolicy, book: RangeBook, last_resort: bool
+) -> bool:
+    """May a card of this range pay ``product`` now (ADR-098)? Never one the owner has ruled out
+    or listed for another product. One that waits after failures, or failed this very order, only as
+    the last resort, and in ``book.strict`` not one that failed this order at all."""
+    if in_ranges(bin6, pol.blocked_bins) or other_products(bin6, product, pol):
+        return False
+    if book.strict and bin6 in book.failed:
+        return False
+    return last_resort or not book.waits(product, bin6)
 
 
 def plan_cards(
@@ -207,18 +222,21 @@ def plan_cards(
     policy: FundingPolicy | None,
     wallet: Decimal | None,
     fee_rates: Mapping[str, Decimal] | None = None,
+    book: RangeBook | None = None,
+    last_resort: bool = False,
 ) -> list[CardPlan]:
     """The cards that can pay ``need`` now, best first (all of them; the caller still checks
     usage caps and in-flight orders). A card short of ``need`` qualifies only when the policy
     allows automatic top-ups, the top-up fits the policy's allowance and the wallet covers it
-    with the product's recharge fee."""
+    with the product's recharge fee. ``last_resort``: also cards of a range that waits."""
     pol = policy or FundingPolicy()
+    book = book or RangeBook()
     rates = fee_rates or {}
     plans: list[CardPlan] = []
     for c in cards:
         if c.status != "ACTIVE" or blocked_for(product, c.restricted):
             continue
-        if other_products(c.bin6, product, pol):
+        if not range_ok(c.bin6, product, pol, book, last_resort):
             continue
         short = need - c.available
         if short <= 0:
@@ -239,6 +257,7 @@ def plan_cards(
             # the product's own BIN order first (owner 2026-12-16: Google Pay takes the HK ranges),
             # even over a card that needs no top-up: a card the checkout refuses is not cheaper
             _bin_rank(p.card.bin6, own) if own else 0,
+            book.waits(product, p.card.bin6),
             p.topup > 0,
             preferred.get(str(p.card.id), len(preferred)),
             _bin_rank(p.card.bin6, pol.bin_priority),
@@ -261,20 +280,57 @@ class OpenPlan:
         return self.init + self.fee
 
 
+def _listed(product: str, pol: FundingPolicy) -> tuple[str, ...]:
+    return (*pol.product_bins.get(product, ()), *pol.bin_priority)
+
+
+def _hong_kong(p: Any) -> bool:
+    return str(getattr(p, "issuing_area", "") or "").strip().lower() in ("hong kong", "香港", "hk")
+
+
+def open_rank(p: Any, bin6: str, product: str, pol: FundingPolicy, book: RangeBook) -> tuple:
+    """Which range a NEW card is opened in, smallest first (ADR-098):
+
+    0. ranges the owner put above the first one that has proven itself: new recommendations;
+    1. proven ranges, in turns: the one whose newest card is the oldest;
+    2. the other ranges on the owner's list in their order, weak ones after them;
+    3. ranges on no list, or that the supplier itself advises against for the product;
+    4. (last resort only) ranges that wait after failures.
+
+    Without results (none yet, or switched off) this is the owner's order."""
+    order = _listed(product, pol)
+    pos = _bin_rank(bin6, order)
+    r = book.of(product, bin6)
+    proven = [_bin_rank(b, order) for (x, b), v in book.results.items()
+              if x == product and v.proven and not book.waits(product, b)]  # fmt: skip
+    if book.waits(product, bin6):
+        return (4, "", pos)
+    if pos == len(order) or (product == "gpt" and getattr(p, "not_for_gpt", False)):
+        return (3, "", pos)
+    if r.proven:
+        return (1, book.opened.get(bin6, ""), pos)
+    if r.weak:
+        return (2, "weak", pos)
+    return (0 if pos < min(proven, default=pos + 1) else 2, "", pos)
+
+
 def pick_open_product(
     products: Iterable[Any],
     need: Decimal,
     product: str,
     policy: FundingPolicy | None,
     wallet: Decimal | None,
+    book: RangeBook | None = None,
+    last_resort: bool = False,
 ) -> OpenPlan | None:
     """ADR-049: the card product to open for an order that no card can pay, or ``None``. Only an
     enabled product with a known opening fee and minimum that does not block ``product``'s
     checkout; first load = ``need`` in whole dollars up, at least the product's minimum (and at
     most its maximum). It must fit the policy's allowance and the wallet (with the product's
-    top-up fee rate, unknown = :data:`UNKNOWN_FEE_RATE`). Order: the owner's BIN priority, then
-    the smallest total."""
+    top-up fee rate, unknown = :data:`UNKNOWN_FEE_RATE`). Order: :func:`open_rank`, then the
+    smallest total."""
     pol = policy or FundingPolicy()
+    book = book or RangeBook()
     if not pol.auto_open or wallet is None:
         return None
     best: tuple[tuple[Any, ...], OpenPlan] | None = None
@@ -296,16 +352,12 @@ def pick_open_product(
         if init + fee > pol.allowance or init * (1 + rate) + fee > wallet:
             continue
         bin6 = re.sub(r"\D", "", str(getattr(p, "bin", "") or ""))[:6]
-        if other_products(bin6, product, pol):
+        if not range_ok(bin6, product, pol, book, last_resort):
             continue
+        if product == "gpt" and _hong_kong(p) and not in_ranges(bin6, _listed(product, pol)):
+            continue  # 0 of 5: ChatGPT's checkout blocks cards from there
         plan = OpenPlan(code, init, fee)
-        own = pol.product_bins.get(product, ())
-        key = (
-            _bin_rank(bin6, own) if own else 0,
-            _bin_rank(bin6, pol.bin_priority),
-            plan.total,
-            code,
-        )
+        key = (*open_rank(p, bin6, product, pol, book), plan.total, code)
         if best is None or key < best[0]:
             best = (key, plan)
     return best[1] if best else None

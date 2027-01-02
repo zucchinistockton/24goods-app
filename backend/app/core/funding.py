@@ -17,6 +17,8 @@ the other ChatGPT sources while it runs a promotion (``off`` | ``on``, until the
 points). Owner 2026-12-16 (#172):
 ``bin_priority_by_product`` (a product's own BIN order, ahead of everything else for it) and
 ``card_reuse_after_days`` (a capped card nothing charged for this long is reset; 0 = never).
+ADR-098 (owner 2027-01-02): ``bin_blocked`` (ranges that are never used, whatever the lists say)
+and ``bins_by_results`` (the order of the ranges follows what worked).
 """
 
 from __future__ import annotations
@@ -27,9 +29,13 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-# the owner's recommended card ranges (2026-11-19): success rate >= 90 %
-DEFAULT_BINS = ("532604", "537882", "428852", "446619", "474613", "537872")
+# the owner's recommended card ranges (2026-11-19): success rate >= 90 %; the two Visa ranges on top
+# since 2027-01-02, used as soon as the supplier offers them (ADR-098)
+DEFAULT_BINS = ("486555", "446602", "532604", "537882", "428852", "446619", "474613", "537872")
 MAX_BINS = 20
+# ADR-098 (owner 2027-01-02): ranges that are never used again, for no product and at no issuer.
+# ChatGPT's checkout blocked 5 of 5 orders paid with them
+BLOCKED_BINS = ("558325", "545020")
 # ADR-055
 DEFAULT_ISSUERS = ("zovocard", "vmcardio")
 MAX_ISSUERS = 4
@@ -42,11 +48,14 @@ ZZSHU_FIRST = ("off", "on", "auto")  # ADR-096
 REUSE_DAYS = (40, 0, 365)
 _BIN_RE = re.compile(r"^\d{6,9}$")
 # owner 2026-12-16 (#172): a BIN priority PER PRODUCT, ranked before everything else for that
-# product (Google Pay takes the HK ranges 545020 / 558325, so Gemini prefers them). A product
-# without a list uses the global ``bin_priority`` alone. The keys mirror the direct engine's
-# products (the core cannot import the supplier package; a test pins the two together).
+# product (Google Pay takes HK ranges, so Gemini prefers them; the supplier names these for Google,
+# and 545020 / 558325 left the list with ADR-098). A product without a list uses the global
+# ``bin_priority`` alone. The keys mirror the direct engine's products (the core cannot import the
+# supplier package; a test pins the two together).
 PRODUCT_BIN_KEYS = ("gpt", "claude", "grok", "gemini")
-DEFAULT_PRODUCT_BINS: dict[str, tuple[str, ...]] = {"gemini": ("545020", "558325")}
+DEFAULT_PRODUCT_BINS: dict[str, tuple[str, ...]] = {
+    "gemini": ("533347", "534934", "537165", "544937", "223467")
+}
 # (default, minimum, maximum) in USD
 LIMITS: dict[str, tuple[Decimal, Decimal, Decimal]] = {
     "daily_cap_usd": (Decimal(300), Decimal(0), Decimal(10000)),
@@ -71,6 +80,8 @@ BOOLS: dict[str, bool] = {
     # owner 2026-11-25: call the vendor's cancel-renewal (session only) before each upgrade order;
     # off by default, results are logged either way and never block the order
     "cancel_renewal_before_upgrade": False,
+    # ADR-098: a range that fails waits, ranges that work take turns; off = always the lists' order
+    "bins_by_results": True,
 }
 
 
@@ -93,6 +104,7 @@ def defaults() -> dict[str, Any]:
         "zzshu_points_alert": POINTS_ALERT[0],
         **{key: str(lim[0]) for key, lim in LIMITS.items()},
         "bin_priority": list(DEFAULT_BINS),
+        "bin_blocked": list(BLOCKED_BINS),
         "zzshu_card_issuers": list(DEFAULT_ISSUERS),
         "vmcardio_bin_priority": list(DEFAULT_VM_BINS),
         "vmcardio_reserve_slots": VM_RESERVE[0],
@@ -228,7 +240,7 @@ def validate(patch: Mapping[str, Any], current: Mapping[str, Any] | None = None)
             out[key] = _points_alert(v)
         elif key == "bin_priority":
             out[key] = _bins(v)
-        elif key == "vmcardio_bin_priority":
+        elif key in ("vmcardio_bin_priority", "bin_blocked"):
             out[key] = _bins(v, key)
         elif key == "bin_priority_by_product":
             out[key] = _product_bins(v)
@@ -276,6 +288,7 @@ def normalize(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         ("zzshu_first", _first_mode),
         ("zzshu_first_until", _first_until),
         ("vmcardio_bin_priority", lambda v: _bins(v, "vmcardio_bin_priority")),
+        ("bin_blocked", lambda v: _bins(v, "bin_blocked")),
         ("bin_priority_by_product", _product_bins),
         ("card_reuse_after_days", _reuse_days),
     ):

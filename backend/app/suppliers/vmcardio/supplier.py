@@ -55,6 +55,7 @@ from app.suppliers.base import (
     dec,
 )
 from app.suppliers.vmcardio.client import VmcardioClient
+from app.suppliers.zovocard.funding import in_ranges
 from app.suppliers.zovocard.supplier import CardSecret, DedicatedCard, DedicatedRead
 
 log = logging.getLogger("app.suppliers.vmcardio")
@@ -293,7 +294,9 @@ class VmcardioSupplier:
             raise SupplierError(
                 "wallet too low", outcome=Outcome.UNAVAILABLE, error_code=FUNDS_INSUFFICIENT
             )
-        bins = pol.vmcardio_bins or DEFAULT_BINS
+        bins = tuple(
+            b for b in pol.vmcardio_bins or DEFAULT_BINS if not in_ranges(b[:6], pol.blocked_bins)
+        )
         plan = pick_product(await self.products(fresh=True), bins, pol.vmcardio_reserve_slots)
         if plan is None:
             raise SupplierError(

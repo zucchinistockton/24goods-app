@@ -193,6 +193,7 @@ class Result:
     # ``failed_precharge`` with its fee and funding hold released or none): ADR-054 lets the job
     # go to the standby source
     precharge_clean: bool = False
+    card_range: str | None = None  # ... and the range (first six digits) of the card it used
     card_returned: bool = True  # card_leftover went back by a refund
     card_swept: bool = False  # the card was refunded and is finished (frozen, or gone)
     points_cost: int | None = None  # zzshu: the points this finished order was charged (ADR-096)
@@ -283,6 +284,12 @@ class FundingPolicy:
     # cards an earlier attempt of THIS order failed on (a clean refusal, nothing charged): the new
     # attempt pays with another card. Also part of ``excluded_cards``
     avoid_cards: frozenset[str] = frozenset()
+    # ADR-098: card ranges that never pay and are never opened; whether the ranges follow their
+    # results; the cards THIS order failed on, whose ranges come last, or are out (``other_range``)
+    blocked_bins: tuple[str, ...] = ()
+    bins_by_results: bool = True
+    failed_cards: frozenset[str] = frozenset()
+    other_range: bool = False
 
 
 class Leftover(Decimal):

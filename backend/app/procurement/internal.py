@@ -429,6 +429,16 @@ def create_procurement_app(ctx: ProcurementContext) -> Starlette:
         except Exception as exc:
             return _card_error(exc)
 
+    async def cards_ranges(request: Request) -> JSONResponse:
+        got = await _card_call(request, "proc:cards", 60)
+        if isinstance(got, JSONResponse):
+            return got
+        _data, tid, sid = got
+        try:
+            return JSONResponse(await cardpool.ranges(ctx, tid, sid), headers=NO_STORE)
+        except Exception as exc:
+            return _card_error(exc)
+
     async def cards_schedule(request: Request) -> JSONResponse:
         got = await _card_call(request, "proc:cards-schedule", 60)
         if isinstance(got, JSONResponse):
@@ -574,6 +584,7 @@ def create_procurement_app(ctx: ProcurementContext) -> Starlette:
             Route("/internal/zzshu/account", zzshu_account_read, methods=["POST"]),
             Route("/internal/zzshu/recharge", zzshu_recharge, methods=["POST"]),
             Route("/internal/cards/pool", cards_pool, methods=["POST"]),
+            Route("/internal/cards/ranges", cards_ranges, methods=["POST"]),
             Route("/internal/cards/schedule", cards_schedule, methods=["POST"]),
             Route("/internal/cards/rules", cards_rules, methods=["POST"]),
             Route("/internal/cards/rules-set", cards_rules_set, methods=["POST"]),

@@ -22,7 +22,10 @@ from app.models import AuditLog, Order, SupplierAccount
 WINDOW = timedelta(hours=6)
 MAX_ROWS = 20
 SMS_EVERY_S = 6 * 3600  # one message per SMS supplier and reason in this time
-SWITCHED = ("procurement.precharge_failover", "sms.backup_used", "procurement.issuer_switched")
+SWITCHED = (
+    "procurement.precharge_failover", "sms.backup_used", "procurement.issuer_switched",
+    "procurement.card_range_switched",
+)  # fmt: skip
 MOVED = ("procurement.direct_cooldown", "procurement.supplier_recovered")
 NAMES = {
     "zovocard": "ZovoCard", "avanfinity": "Avanfinity", "zzshu": "ZZSHU", "vmcardio": "vmcardio",
@@ -44,6 +47,7 @@ REASONS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("amount", ("amount_changed", "price_changed", "quote_changed", "quote_expired")),
     ("price", ("over_bound",)),
     ("sign_in", ("session", "sign_in", "token", "login", "credential")),
+    ("range", ("no_other_range",)),
     ("card", ("no_funding_card", "funding_cap", "topup", "no_card", "card_pool")),
     ("stock", ("no_numbers", "plan_unavailable", "not_offered", "not_purchasable", "out_of_stock",
                "quote_unavailable")),
@@ -116,6 +120,14 @@ async def alert_switches(res: Resources, db: AsyncSession, tid: uuid.UUID, now: 
             lines += [T("proc.switched", frm=frm, to=to), *explain(code, d.get("from"))]
         elif action == "procurement.issuer_switched":
             lines.append(T("proc.issuer_backup", frm=frm, to=to))
+        elif action == "procurement.card_range_switched":
+            bin6, last4 = str(d.get("range") or "-"), str(d.get("last4") or "-")
+            what = PRODUCTS.get(str(d.get("product")), str(d.get("product") or ""))
+            lines += [
+                T("proc.range_refused", bin=bin6, last4=last4, product=what, code=str(code)[:64]),
+                T("proc.range_next", supplier=name(d.get("supplier"))),
+            ]
+            label = "label.card_range"
         elif action == "sms.backup_used":
             lines += [
                 T("proc.sms_backup", frm=frm, to=to, country=str(d.get("country"))),

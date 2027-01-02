@@ -125,6 +125,8 @@ async def policy(
     now: datetime,
     exclude_job: uuid.UUID | None = None,
     avoid: frozenset[str] = frozenset(),
+    failed: frozenset[str] = frozenset(),
+    other_range: bool = False,
 ) -> FundingPolicy:
     st = await settings_of(db, tenant_id)
     spent = await spent_today(db, tenant_id, now) if st["auto_recharge"] else 0
@@ -149,6 +151,10 @@ async def policy(
         vmcardio_reserve_slots=int(st["vmcardio_reserve_slots"]),  # type: ignore[call-overload]
         excluded_cards=await never_funding_cards(db, tenant_id, supplier_id) | avoid,
         avoid_cards=avoid,
+        blocked_bins=tuple(str(b) for b in st["bin_blocked"]),  # type: ignore[attr-defined]
+        bins_by_results=st["bins_by_results"] is True,
+        failed_cards=failed,
+        other_range=other_range,
     )
 
 

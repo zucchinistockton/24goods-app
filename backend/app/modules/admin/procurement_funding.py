@@ -120,6 +120,8 @@ class FundingIn(BaseModel):
     price_tolerance_usd: Decimal | None = Field(default=None, ge=0, le=50)
     per_topup_max_usd: Decimal | None = Field(default=None, ge=0, le=5000)
     bin_priority: list[str] | None = Field(default=None, max_length=fs.MAX_BINS)
+    bin_blocked: list[str] | None = Field(default=None, max_length=fs.MAX_BINS)
+    bins_by_results: StrictBool | None = None
     zzshu_card_issuers: list[str] | None = Field(default=None, max_length=fs.MAX_ISSUERS)
     vmcardio_bin_priority: list[str] | None = Field(default=None, max_length=fs.MAX_BINS)
     vmcardio_reserve_slots: int | None = Field(default=None, ge=0, le=100)

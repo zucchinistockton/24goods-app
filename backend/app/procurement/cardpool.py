@@ -11,13 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import select
 
 from app.core.db import tenant_session
 from app.models import ProcurementJob
-from app.procurement import service
+from app.procurement import service, topups
 from app.procurement.context import ProcurementContext
 from app.procurement.funding import funding_card_clash
 from app.suppliers.zovocard import cardpool as cp
@@ -121,6 +122,20 @@ async def pool(
             }
 
         return await asyncio.wait_for(work(), ctx.settings.probe_timeout_s * 2)
+    finally:
+        await supplier.aclose()
+
+
+async def ranges(
+    ctx: ProcurementContext, tenant_id: uuid.UUID, supplier_id: uuid.UUID | None
+) -> dict[str, Any]:
+    """The card ranges with their results (ADR-098): what decides which one the next card is of."""
+    ref, supplier, _ = await _client(ctx, tenant_id, supplier_id)
+    try:
+        async with tenant_session(ctx.maker, tenant_id) as db:
+            pol = await topups.policy(db, tenant_id, ref.id, datetime.now(timezone.utc))
+        rows = await asyncio.wait_for(supplier.range_report(pol), ctx.settings.probe_timeout_s * 2)
+        return {"by_results": pol.bins_by_results, "ranges": rows}
     finally:
         await supplier.aclose()
 

@@ -680,6 +680,10 @@ export interface FundingSettings {
   daily_cap_usd: string
   per_topup_max_usd: string
   bin_priority: string[]
+  /** ADR-098: ranges that are never used, whatever the lists say */
+  bin_blocked?: string[]
+  /** ADR-098: a range that fails waits, ranges that work take turns; off = the order of the lists */
+  bins_by_results?: boolean
   /** ADR-055: who opens the dedicated card of a zzshu order, in order (supplier codes) */
   zzshu_card_issuers?: string[]
   /** ADR-055: vmcardio card ranges, best first */
@@ -769,6 +773,29 @@ export function createZzshuApi(c: ApiClient) {
   }
 }
 
+/** ADR-098: one card range at ZovoCard with its results per product */
+export interface CardRange {
+  range: string
+  offered: boolean
+  network: string | null
+  blocked: boolean
+  listed: boolean
+  listed_for: string[]
+  results: { product: string; ok: number; bad: number; proven: boolean; last_code: string | null; waits_until: string | null }[]
+}
+export interface CardRangesView {
+  by_results: boolean
+  ranges: CardRange[]
+}
+export type RangeState = 'works' | 'ready' | 'absent' | 'waits' | 'blocked' | 'unlisted'
+/** What the shop does with a range now: the first that applies */
+export function rangeState(r: CardRange): RangeState {
+  if (r.blocked) return 'blocked'
+  if (r.results.some((x) => x.waits_until)) return 'waits'
+  if (!r.listed && !r.listed_for.length) return 'unlisted'
+  if (!r.offered) return 'absent'
+  return r.results.some((x) => x.proven) ? 'works' : 'ready'
+}
 export const BIN_RE = /^\d{6,9}$/
 export const USD_RE = /^\d{1,5}(\.\d{1,2})?$/
 
@@ -777,5 +804,6 @@ export function createFundingApi(c: ApiClient) {
   return {
     get: () => c.get<FundingView>(base),
     save: (patch: FundingPatch) => c.put<FundingView>(base, patch),
+    ranges: () => c.get<CardRangesView>('/admin/procurement/cards/ranges'),
   }
 }

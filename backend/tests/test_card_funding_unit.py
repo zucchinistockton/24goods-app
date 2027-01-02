@@ -311,7 +311,7 @@ def test_the_price_limit_is_the_larger_of_the_two():
 
 def test_product_bins_setting_defaults_validates_and_survives_corruption():
     st = fs.normalize(None)
-    assert st["bin_priority_by_product"] == {"gemini": ["545020", "558325"]}
+    assert st["bin_priority_by_product"] == {"gemini": list(fs.DEFAULT_PRODUCT_BINS["gemini"])}
     new = fs.validate({"bin_priority_by_product": {"gemini": ["558325"], "gpt": []}})
     assert new["bin_priority_by_product"] == {"gemini": ["558325"]}  # an empty list clears it
     assert fs.validate({"bin_priority_by_product": {}})["bin_priority_by_product"] == {}
@@ -325,7 +325,7 @@ def test_product_bins_setting_defaults_validates_and_survives_corruption():
         with pytest.raises(ValueError):
             fs.validate(bad)
     corrupt = fs.normalize({"bin_priority_by_product": {"gemini": "x"}})
-    assert corrupt["bin_priority_by_product"] == {"gemini": ["545020", "558325"]}
+    assert corrupt["bin_priority_by_product"] == st["bin_priority_by_product"]
 
 
 def test_product_bin_keys_are_the_direct_engine_products():

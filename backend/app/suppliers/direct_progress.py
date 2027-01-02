@@ -173,6 +173,7 @@ CARD_INNOCENT = frozenset({"payments_profile", "session", "account_flagged"})
 SESSION_NEEDED = "session_refresh_required"
 BUYER_ATTEMPTS = 2  # new attempts one order's buyer may start; staff can add more
 NEW_ATTEMPT = "new_attempt"  # timeline event that separates the attempts
+BY_ENGINE = "engine"  # who started it (else ``buyer`` or the staff role)
 SWITCHED = "precharge_failover"  # ... and the one that separates two suppliers
 
 
@@ -561,6 +562,12 @@ def restart(doc: Mapping[str, Any] | None) -> dict[str, Any]:
 
 def avoided_cards(doc: Mapping[str, Any] | None) -> frozenset[str]:
     return frozenset(str(a["card"]) for a in attempts(doc) if a.get("avoid") and a.get("card"))
+
+
+def engine_retried(doc: Mapping[str, Any] | None) -> bool:
+    """The running attempt was started by the shop itself with a card of another range
+    (ADR-098); once per order."""
+    return any(a.get("by") == BY_ENGINE for a in attempts(doc))
 
 
 def failed_uncharged(error_code: str | None, upstream_status: str | None) -> bool:

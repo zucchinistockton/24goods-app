@@ -442,6 +442,9 @@ class MockZovo:
     direct_no_card_next: int = 0  # the next N order POSTs answer the "no card" refusal
     direct_no_card_code: str = "NO_CARD_AVAILABLE"
     direct_switch_to: int | None = None  # vendor_switch: the order finally pays with this card
+    # ADR-098: the catalogue (None = the fixture) and card ranges the payment page blocks
+    products: list[dict[str, Any]] | None = None
+    bad_bins: set[str] = field(default_factory=set)
     direct_switch_seen: list[bool] = field(default_factory=list)  # ``no_auto_card_switch`` as sent
     direct_cards_sent: list[int] = field(default_factory=list)  # ``card_id`` of every order POST
     card_rules: dict[str, dict[str, Any]] = field(default_factory=dict)
@@ -582,10 +585,11 @@ def create_mock_zovocard(state: MockZovo | None = None) -> Starlette:
             "open_fee": card.get("open_fee", 0),
         }
 
+    def _products() -> list[dict[str, Any]]:
+        return mock.products if mock.products is not None else products_fixture()
+
     def _open_card(body: dict[str, Any]) -> JSONResponse:
-        prod = next(
-            (p for p in products_fixture() if p["product_code"] == body.get("product_code")), None
-        )
+        prod = next((p for p in _products() if p["product_code"] == body.get("product_code")), None)
         amount = body.get("init_amount")
         if prod is None or not prod["enabled"]:
             return JSONResponse({"code": 400, "msg": "product unavailable"}, status_code=400)
@@ -601,7 +605,8 @@ def create_mock_zovocard(state: MockZovo | None = None) -> Starlette:
         mock.card_opens += 1
         mock.next_card += 1
         cid = mock.next_card
-        pan = f"4111{cid:012d}"
+        bin6 = str(prod["bin"])[:6]
+        pan = f"4111{cid:012d}" if bin6 == "000000" else f"{bin6}{cid:010d}"
         year = (datetime.now(timezone.utc).year + 4) % 100
         card = {
             "id": cid, "card_number": pan, "cvv": mock.card_cvv or f"{(cid * 37) % 900 + 100}",
@@ -609,6 +614,7 @@ def create_mock_zovocard(state: MockZovo | None = None) -> Starlette:
             "available_amount": float(amount) - mock.short_open
             - (float(prod["open_fee"]) if mock.fee_from_card else 0.0),
             "open_fee": float(prod["open_fee"]), "product_code": prod["product_code"],
+            "created_at": datetime.now(timezone.utc).isoformat(),
         }  # fmt: skip
         mock.cards[cid] = card
         mock.recharges[cid] = []
@@ -814,6 +820,9 @@ def create_mock_zovocard(state: MockZovo | None = None) -> Starlette:
             "source": "api",
             "status": o["status"],
             "stage": o["status"],
+            "product": o.get("product"),
+            "created_at": o.get("created_at"),
+            "last_error_code": o.get("code"),
             "currency": o["currency"],
             "quoted_amount_minor": o["amount"],
             "final_amount_minor": o["amount"] if o["status"] == "completed" else None,
@@ -891,6 +900,7 @@ def create_mock_zovocard(state: MockZovo | None = None) -> Starlette:
             "client_request_id": rid,
             "plan": plan,
             "product": product,
+            "created_at": datetime.now(timezone.utc).isoformat(),
             "status": "queued",
             "polls": 0,
             "currency": row["checkout_currency"],
@@ -946,9 +956,14 @@ def create_mock_zovocard(state: MockZovo | None = None) -> Starlette:
                 pass  # the first read still sees it queued (a cancel is possible)
             elif mock.direct_end == "running" or o["polls"] < mock.direct_polls:
                 o["status"] = "running"
+            elif str(mock.cards.get(o["card_id"], {}).get("card_number"))[:6] in mock.bad_bins:
+                o["status"], o["code"] = "failed_precharge", "checkout_blocked"
             else:
                 o["status"] = mock.direct_end
-        return JSONResponse(_env(0, {"order": _order_view(o), "events": list(mock.direct_events)}))
+        events = list(mock.direct_events)
+        if o.get("code"):
+            events = [{"id": f"ev-{oid}", "category": "failed", "public_code": o["code"]}]
+        return JSONResponse(_env(0, {"order": _order_view(o), "events": events}))
 
     def _upgrade_quotes(body: dict[str, Any]) -> JSONResponse:
         """owner 2026-11-22: an account holding Go / Plus / 5x gets the difference for higher
@@ -1144,7 +1159,8 @@ def create_mock_zovocard(state: MockZovo | None = None) -> Starlette:
             live = [c for _, c in sorted(mock.cards.items()) if c["status"] != "DELETED"]
             rows = [
                 {"id": c["id"], "card_number": c["card_number"], "product_code": c["product_code"],
-                 "available_amount": c["available_amount"], "status": c["status"]}
+                 "available_amount": c["available_amount"], "status": c["status"],
+                 "created_at": c.get("created_at")}
                 for c in live[(page - 1) * size : page * size]
             ]  # fmt: skip
             return JSONResponse(_env(0, {"total": len(live), "list": rows}))
@@ -1251,7 +1267,7 @@ def create_mock_zovocard(state: MockZovo | None = None) -> Starlette:
                 )
             return JSONResponse(_env(0, BALANCE_FIXTURE))
         if path == "/products":
-            return JSONResponse(_env(0, products_fixture()))
+            return JSONResponse(_env(0, _products()))
         if path == "/fx/rates":
             want = [c.strip().upper() for c in request.query_params.get("currency", "").split(",")]
             day = mock.fx_rate_date or datetime.now(timezone.utc).date().isoformat()

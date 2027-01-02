@@ -109,7 +109,8 @@ async def test_roles_buyer_staff_admin_and_foreign_tenant(env, dup):  # noqa: F8
     staff, _ = await env.login("agent")
     admin, _ = await env.login("admin")
     foreign, _ = await env.login("admin", tenant_id=env.other_tenant_id)
-    reads = [f"{API}/suppliers", f"{API}/pool", f"{API}/schedule?plan=pro", f"{API}/risk"]
+    reads = [f"{API}/suppliers", f"{API}/pool", f"{API}/schedule?plan=pro", f"{API}/risk",
+             f"{API}/ranges"]  # fmt: skip
     admin_only = [f"{API}/rules"]
     for url in reads + admin_only:
         assert (await buyer.get(url)).status_code in (401, 403), url
@@ -134,7 +135,7 @@ async def test_roles_buyer_staff_admin_and_foreign_tenant(env, dup):  # noqa: F8
 
 async def test_internal_card_routes_need_the_token(env, dup):  # noqa: F811
     await _zovo(dup, _vendor2(), AUTO)
-    for path in ("pool", "schedule", "rules", "rules-set", "reset-failed"):
+    for path in ("pool", "ranges", "schedule", "rules", "rules-set", "reset-failed"):
         r = await env.res.procurement.post(
             f"/internal/cards/{path}", json={"tenant_id": str(env.tenant_id)},
             headers={"X-Internal-Token": "x" * 40},

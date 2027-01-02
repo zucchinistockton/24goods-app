@@ -28,6 +28,7 @@ import {
 import PricingPanel from '../components/PricingPanel.vue'
 import RegionsPanel from '../components/RegionsPanel.vue'
 import CardsPanel from '../components/CardsPanel.vue'
+import CardRangesPanel from '../components/CardRangesPanel.vue'
 import FundingPanel from '../components/FundingPanel.vue'
 import ZzshuPanel from '../components/ZzshuPanel.vue'
 import RedeemPanel from '../components/RedeemPanel.vue'
@@ -662,6 +663,7 @@ onMounted(() => {
           <el-badge v-if="riskLevel !== 'ok'" is-dot :type="riskLevel === 'critical' ? 'danger' : 'warning'" class="tab-dot" :title="t(`cardPool.riskDot.${riskLevel}`)" />
           <span v-if="riskLevel !== 'ok'" class="sr-only">{{ t(`cardPool.riskDot.${riskLevel}`) }}</span>
         </template>
+        <CardRangesPanel />
         <FundingPanel />
         <CardsPanel @risk="(l) => (riskLevel = l)" />
       </el-tab-pane>

@@ -42,6 +42,8 @@ const form = reactive({
   daily_cap_usd: '',
   per_topup_max_usd: '',
   bins: '',
+  blocked: '',
+  byResults: true,
   issuers: '',
   vmBins: '',
   vmReserve: '',
@@ -67,6 +69,8 @@ function fill(v: FundingView) {
     daily_cap_usd: v.settings.daily_cap_usd,
     per_topup_max_usd: v.settings.per_topup_max_usd,
     bins: v.settings.bin_priority.join(' '),
+    blocked: (v.settings.bin_blocked ?? []).join(' '),
+    byResults: v.settings.bins_by_results ?? true,
     issuers: (v.settings.zzshu_card_issuers ?? ['zovocard']).join(' '),
     vmBins: (v.settings.vmcardio_bin_priority ?? []).join(' '),
     vmReserve: String(v.settings.vmcardio_reserve_slots ?? 1),
@@ -91,6 +95,7 @@ async function load() {
 onMounted(load)
 
 const bins = computed(() => form.bins.split(/[\s,]+/).filter(Boolean))
+const blocked = computed(() => form.blocked.split(/[\s,]+/).filter(Boolean))
 const issuers = computed(() => form.issuers.split(/[\s,]+/).filter(Boolean))
 const vmBins = computed(() => form.vmBins.split(/[\s,]+/).filter(Boolean))
 /** owner 2026-12-16: each product's own BIN order; a product left empty is not sent */
@@ -119,6 +124,7 @@ function validate(): boolean {
   for (const k of ['price_tolerance_pct', 'price_tolerance_usd'] as const)
     if (!/^\d{1,2}(\.\d{1,2})?$/.test(form[k].trim()) || Number(form[k]) > 50) errors[k] = t('funding.err.tolerance')
   if (bins.value.length > 20 || bins.value.some((b) => !BIN_RE.test(b))) errors.bins = t('funding.err.bins')
+  if (blocked.value.length > 20 || blocked.value.some((b) => !BIN_RE.test(b))) errors.blocked = t('funding.err.bins')
   const options = view.value?.issuer_options ?? []
   if (
     !issuers.value.length ||
@@ -152,6 +158,8 @@ const changed = computed(() => {
     Number(s.daily_cap_usd) !== Number(form.daily_cap_usd) ||
     Number(s.per_topup_max_usd) !== Number(form.per_topup_max_usd) ||
     s.bin_priority.join(' ') !== bins.value.join(' ') ||
+    (s.bin_blocked ?? []).join(' ') !== blocked.value.join(' ') ||
+    (s.bins_by_results ?? true) !== form.byResults ||
     (s.zzshu_card_issuers ?? []).join(' ') !== issuers.value.join(' ') ||
     (s.vmcardio_bin_priority ?? []).join(' ') !== vmBins.value.join(' ') ||
     Number(s.vmcardio_reserve_slots ?? 1) !== Number(form.vmReserve) ||
@@ -180,6 +188,8 @@ async function save() {
         daily_cap_usd: form.daily_cap_usd.trim(),
         per_topup_max_usd: form.per_topup_max_usd.trim(),
         bin_priority: bins.value,
+        bin_blocked: blocked.value,
+        bins_by_results: form.byResults,
         zzshu_card_issuers: issuers.value,
         vmcardio_bin_priority: vmBins.value,
         vmcardio_reserve_slots: Number(form.vmReserve),
@@ -270,6 +280,14 @@ const when = (iso: string | null) => (iso ? iso.replace('T', ' ').slice(0, 16) +
         <el-form-item :label="t('funding.bins')" :error="errors.bins">
           <el-input v-model="form.bins" class="mono" spellcheck="false" autocomplete="off" />
           <div class="muted small">{{ t('funding.binsHint') }}</div>
+        </el-form-item>
+        <el-form-item :label="t('funding.byResults')">
+          <el-switch v-model="form.byResults" :aria-label="t('funding.byResults')" />
+          <div class="muted small">{{ t('funding.byResultsHint') }}</div>
+        </el-form-item>
+        <el-form-item :label="t('funding.blocked')" :error="errors.blocked">
+          <el-input v-model="form.blocked" class="mono blocked" spellcheck="false" autocomplete="off" />
+          <div class="muted small">{{ t('funding.blockedHint') }}</div>
         </el-form-item>
         <el-form-item :label="t('funding.productBins')" :error="errors.productBins">
           <div class="product-bins">

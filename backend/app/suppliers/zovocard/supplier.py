@@ -47,6 +47,7 @@ from app.suppliers.direct_credential import CredentialError, mask_email, validat
 from app.suppliers.gpt_session import session_facts
 from app.suppliers.zovocard import direct as dr
 from app.suppliers.zovocard import funding as fd
+from app.suppliers.zovocard import ranges as rg
 from app.suppliers.zovocard.client import ZovoClient
 from app.suppliers.zovocard.webhook import mask_pan, parse_webhook
 
@@ -64,6 +65,8 @@ SWEEP_MAX = 10  # cards swept per pass (each is one usage read + one refund)
 FUND_TTL_S = 30.0
 FUND_MAX_PAGES = 5  # 500 cards
 FUND_MAX_USAGE_READS = 6  # usage reads per check (best candidates first)
+RANGE_TTL_S = 300.0  # the order list behind the results per card range (a paid job reads it fresh)
+RANGE_PAGES = 2  # of 100 orders
 
 
 @dataclass(frozen=True)
@@ -127,6 +130,8 @@ class CardProduct:
     recharge_fee: Decimal | None = None  # a RATE (vendor 6.1), applied to a top-up
     bin: str = ""  # card range, e.g. 537872713 (ADR-049 BIN priority)
     restricted: tuple[str, ...] = ()  # the range's blocked merchants
+    note: str = ""  # the supplier's own remark on the range
+    not_for_gpt: bool = False  # ... which advises against ChatGPT (ADR-098)
 
 
 def region_offered(catalog: PlanCatalog, country: object) -> bool:
@@ -319,12 +324,17 @@ def _dec_or_none(v: Any) -> Decimal | None:
         return None
 
 
+_NOT_GPT_RE = re.compile(r"不建议\s*(?:充|冲|用于)?\s*(?:GPT|ChatGPT|OpenAI)", re.IGNORECASE)
+
+
 def parse_card_products(data: Any) -> list[CardProduct]:
     items = data if isinstance(data, list) else []
     out: list[CardProduct] = []
     for p in items:
         if not isinstance(p, Mapping) or not isinstance(p.get("product_code"), str):
             continue
+        notes = p.get("bin_notes")
+        note = " ".join(str(v) for v in notes.values() if v) if isinstance(notes, Mapping) else ""
         out.append(
             CardProduct(
                 product_code=p["product_code"][:64],
@@ -346,6 +356,8 @@ def parse_card_products(data: Any) -> list[CardProduct]:
                         else []
                     )
                 ),
+                note=dr.vendor_text(note, 200),
+                not_for_gpt=bool(_NOT_GPT_RE.search(f"{note} {p.get('description') or ''}")),
             )
         )
     return out
@@ -368,6 +380,7 @@ class ZovoCardSupplier:
         # ADR-048: short caches for the storefront check (a fresh check never reads them)
         self._fund_cards_hit: tuple[float, list[fd.FundCard]] | None = None
         self._wallet_hit: tuple[float, Decimal] | None = None
+        self._orders_hit: tuple[float, list[rg.Order]] | None = None  # ADR-098
         self._usage_hit: dict[tuple[int, str, str], tuple[float, tuple[Any, ...]]] = {}
         # ADR-054: dedicated cards opened for a zzshu order; never offered as a funding card
         self._dedicated: set[int] = set()
@@ -949,6 +962,97 @@ class ZovoCardSupplier:
         self._fund_cards_hit = (time.monotonic(), cards)
         return cards
 
+    async def _range_orders(self, fresh: bool) -> list[rg.Order]:
+        """Our latest orders at the supplier (ADR-098). An unreadable list keeps the last one: the
+        choice of a card then falls back to what was known, at worst to the owner's order."""
+        hit = self._orders_hit
+        if hit is not None and not fresh and time.monotonic() - hit[0] < RANGE_TTL_S:
+            return hit[1]
+        out: list[rg.Order] = []
+        try:
+            for page in range(1, RANGE_PAGES + 1):
+                resp = await self.client.get(
+                    "/gpt-direct/orders", params={"page": str(page), "page_size": "100"}
+                )
+                rows = resp.data.get("list") if isinstance(resp.data, Mapping) else None
+                out.extend(rg.parse_orders(rows))
+                if not isinstance(rows, list) or len(rows) < 100:
+                    break
+        except SupplierError as exc:
+            log.warning("order list for the card ranges not read reason=%s", exc.reason)
+            out = hit[1] if hit is not None else []
+        self._orders_hit = (time.monotonic(), out)
+        return out
+
+    async def _range_book(
+        self, pol: FundingPolicy | None, cards: list[fd.FundCard], fresh: bool
+    ) -> rg.RangeBook:
+        """``cards``: all our cards, also those this order may not use (they name the ranges)."""
+        pol = pol or FundingPolicy()
+        bins = {str(c.id): c.bin6 for c in cards if c.bin6}
+        return rg.RangeBook(
+            results=rg.results(await self._range_orders(fresh), bins)
+            if pol.bins_by_results
+            else {},
+            opened=rg.newest(cards) if pol.bins_by_results else {},
+            failed=frozenset(bins[c] for c in pol.failed_cards if c in bins),
+            strict=pol.other_range,
+        )
+
+    async def range_report(self, pol: FundingPolicy) -> list[dict[str, Any]]:
+        """Every card range the shop has on a list, has used, or could open here: whether the
+        supplier offers it, how it did and whether it waits (console, ADR-098). Read only."""
+        cards = await self._fund_cards(True)
+        products = await self.card_products(fresh=True)
+        book = await self._range_book(replace(pol, bins_by_results=True), cards, True)
+        offers: dict[str, CardProduct] = {}
+        for p in products:
+            if p.enabled is True and len(p.bin) >= 6:
+                offers.setdefault(p.bin[:6], p)
+        listed = [
+            *pol.blocked_bins,
+            *pol.bin_priority,
+            *(b for v in pol.product_bins.values() for b in v),
+        ]
+        names = list(
+            dict.fromkeys(b[:6] for b in (*listed, *(b for _p, b in book.results), *offers))
+        )
+        out: list[dict[str, Any]] = []
+        for b in names:
+            p = offers.get(b)
+            out.append(
+                {
+                    "range": b,
+                    "offered": p is not None,
+                    "network": p.network if p else None,
+                    "area": p.issuing_area if p else None,
+                    "open_fee": str(p.open_fee) if p and p.open_fee is not None else None,
+                    "note": p.note if p else "",
+                    "not_for_gpt": bool(p and p.not_for_gpt),
+                    "blocked": fd.in_ranges(b, pol.blocked_bins),
+                    "listed": fd.in_ranges(b, pol.bin_priority),
+                    "listed_for": sorted(
+                        k for k, v in pol.product_bins.items() if fd.in_ranges(b, v)
+                    ),
+                    "results": [
+                        {
+                            "product": product,
+                            "ok": r.ok,
+                            "bad": r.bad,
+                            "proven": r.proven,
+                            "last_code": r.last_code or None,
+                            "last_bad": r.last_bad.isoformat() if r.last_bad else None,
+                            "waits_until": r.paused_until.isoformat()
+                            if r.paused_until is not None and r.paused_until > book.now
+                            else None,
+                        }
+                        for (product, x), r in sorted(book.results.items())
+                        if x == b
+                    ],
+                }
+            )
+        return out
+
     async def _wallet(self, fresh: bool) -> Decimal | None:
         hit = self._wallet_hit
         if hit is not None and not fresh and time.monotonic() - hit[0] < FUND_TTL_S:
@@ -1006,6 +1110,7 @@ class ZovoCardSupplier:
         except SupplierError as exc:
             return Availability(False, exc.reason, cost_estimate=cost, checked_at=now)
         pol = offer.funding
+        book = await self._range_book(pol, cards, fresh)
         if pol is not None and pol.excluded_cards:
             # a card the engine always refuses (a zzshu order's dedicated card, a buyer's card) is
             # not "a card that can pay": counting it keeps the plan in stock, skips the new card
@@ -1025,7 +1130,7 @@ class ZovoCardSupplier:
                 }
             except SupplierError:
                 rates = {}  # unknown rates are budgeted high (fd.UNKNOWN_FEE_RATE)
-        plans = fd.plan_cards(cards, need.amount, spec.product, pol, wallet, rates)
+        plans = fd.plan_cards(cards, need.amount, spec.product, pol, wallet, rates, book, True)
         if not plans and pol is not None and pol.auto_recharge and wallet is None:
             # the wallet could not be read: "no money" is not known (payment audit M1)
             return Availability(False, "wallet_unreadable", cost_estimate=cost, checked_at=now)
@@ -1033,32 +1138,46 @@ class ZovoCardSupplier:
         masks: list[tuple[str, str]] = []  # the engine checks them against buyers' cards (H1)
         topups: list[tuple[str, Decimal]] = []
         busy = False
-        for reads, p in enumerate(plans):
-            if len(usable) >= fd.MAX_CARDS or reads >= FUND_MAX_USAGE_READS:
+        reads = 0
+        for last_resort in (False, True):
+            # ranges that wait after failures come last of all: after a new card of another range
+            if last_resort and not book.any_waits(spec.product):
                 break
-            remaining, waiting, usage_status = await self._usage(
-                p.card.id, spec.product, spec.plan, fresh
-            )
-            if usage_status is not None and usage_status != "ACTIVE":
-                continue  # e.g. DELETED meanwhile
-            problem = dr.funding_card_problem(p.card.status, True, remaining, waiting)
-            if problem == "funding_card_busy":
-                busy = True
-                continue
-            if problem is not None:
-                continue
-            usable.append((str(p.card.id), p.card.last4))
-            if p.card.mask:
-                masks.append((str(p.card.id), p.card.mask))
-            if p.topup > 0:
-                topups.append((str(p.card.id), p.topup))
-        if not usable and not busy and pol is not None and pol.auto_open:
-            opened = await self._open_for(spec, need.amount, pol, wallet, cards, cost, now, fresh)
-            if opened is not None:
-                return opened
+            for p in plans:
+                if book.waits(spec.product, p.card.bin6) is not last_resort:
+                    continue
+                if len(usable) >= fd.MAX_CARDS or reads >= FUND_MAX_USAGE_READS:
+                    break
+                reads += 1
+                remaining, waiting, usage_status = await self._usage(
+                    p.card.id, spec.product, spec.plan, fresh
+                )
+                if usage_status is not None and usage_status != "ACTIVE":
+                    continue  # e.g. DELETED meanwhile
+                problem = dr.funding_card_problem(p.card.status, True, remaining, waiting)
+                if problem == "funding_card_busy":
+                    busy = True
+                    continue
+                if problem is not None:
+                    continue
+                usable.append((str(p.card.id), p.card.last4))
+                if p.card.mask:
+                    masks.append((str(p.card.id), p.card.mask))
+                if p.topup > 0:
+                    topups.append((str(p.card.id), p.topup))
+            if usable or busy:
+                break
+            if pol is not None and pol.auto_open:
+                opened = await self._open_for(
+                    spec, need.amount, pol, wallet, cards, cost, now, fresh, book, last_resort
+                )
+                if opened is not None:
+                    return opened
         if not usable:
             if busy:
                 reason = dr.CARD_POOL_BUSY
+            elif book.strict and book.failed:
+                reason = dr.NO_OTHER_RANGE  # the next supplier takes over
             elif plans:
                 reason = dr.NO_FUNDING_CARD  # every card that has the money is used up
             else:
@@ -1083,6 +1202,8 @@ class ZovoCardSupplier:
         cost: Money | None,
         now: datetime,
         fresh: bool,
+        book: rg.RangeBook,
+        last_resort: bool,
     ) -> Availability | None:
         """ADR-049: no card can pay, but the wallet can open one. The storefront check only says
         "available" (nothing is spent while buyers browse); the FRESH check of a paid job opens
@@ -1092,7 +1213,7 @@ class ZovoCardSupplier:
             products = await self.card_products(fresh=fresh)
         except SupplierError:
             return None
-        plan = fd.pick_open_product(products, need, spec.product, pol, wallet)
+        plan = fd.pick_open_product(products, need, spec.product, pol, wallet, book, last_resort)
         if plan is None:
             return None
         if not fresh:
@@ -1207,7 +1328,11 @@ class ZovoCardSupplier:
             wallet = max(Decimal(0), wallet - pol.reserved)
         cards = await self._fund_cards(True)
         products = await self.card_products(fresh=True)
-        plan = fd.pick_open_product(products, need, "gpt", replace(pol, auto_open=True), wallet)
+        book = await self._range_book(pol, cards, True)
+        pol = replace(pol, auto_open=True)
+        plan = fd.pick_open_product(
+            products, need, "gpt", pol, wallet, book
+        ) or fd.pick_open_product(products, need, "gpt", pol, wallet, book, True)
         if plan is None:
             raise SupplierError(
                 "no card product fits",
@@ -1942,6 +2067,7 @@ class ZovoCardSupplier:
                 card_id=card_id,
                 card_last4=card_last4,
                 precharge_clean=dr.failed_precharge_clean(order),
+                card_range=await self._range_of(card_id),
             )
         if phase == "pending":
             return Result(
@@ -1964,6 +2090,14 @@ class ZovoCardSupplier:
             secrets=(dr.delivery_text(spec, mask, ref),),  # plan, masked account, order: no secret
             cost=_order_cost(order),
         )
+
+    async def _range_of(self, card_id: str | None) -> str | None:
+        """The first six digits of one of our cards, for the staff message about a failure."""
+        try:
+            cards = await self._fund_cards(False)
+        except SupplierError:
+            return None
+        return next((c.bin6 for c in cards if str(c.id) == card_id and c.bin6), None)
 
     async def _direct_query(self, job: JobSpec) -> Result:
         """Reconcile by READS only (never a POST): the recorded order, else the vendor's order list

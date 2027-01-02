@@ -91,6 +91,7 @@ from app.suppliers.base import (
     job_idempotency_key,
 )
 from app.suppliers.zovocard import direct as dr
+from app.suppliers.zovocard import ranges
 
 log = logging.getLogger("app.procurement.engine")
 
@@ -1234,16 +1235,21 @@ async def _failover(
     )
 
 
-async def _note_failure(ctx: ProcurementContext, db: AsyncSession, job: ProcurementJob) -> None:
+async def _note_failure(
+    ctx: ProcurementContext, db: AsyncSession, job: ProcurementJob, *, count: bool = True
+) -> None:
     """One order the supplier did not do, without a charge. The third in a row puts the source
     behind the others (:mod:`app.procurement.routing`) and leaves one audit row, which alerts
-    staff. A card whose checkout was blocked is not used for this product again."""
+    staff. A card whose checkout was blocked is not used for this product again. ``count=False``:
+    the order stays with the supplier (:func:`_other_range`), only the card is marked."""
     if job.supplier_id is None or progress.last_problem(job.progress) in progress.CARD_INNOCENT:
         return  # the buyer's own account was refused: it says nothing about the supplier
     product = await _product_of(db, job)
     card = job.used_card_id or job.card_id
     if card and progress.last_failure_code(job.progress) in routing.CARD_BLOCKED:
         await routing.block_card(ctx.redis, job.supplier_id, product, card)
+    if not count:
+        return
     if moved := await routing.failed(ctx.redis, job.supplier_id, product):
         await audit(
             db,
@@ -1305,6 +1311,67 @@ def _about_the_buyer(code: str) -> bool:
     return code in STAYS or (progress.about_account(code) and not _sign_in_refused(code))
 
 
+async def _begin_attempt(
+    db: AsyncSession, job: ProcurementJob, ref: str, by: str, now: datetime
+) -> str | None:
+    """The same source once more after its order ``ref`` provably charged nothing: a new key, the
+    failed attempt on record, no card yet. The card that was used, or None when the attempts are
+    used up (nothing changed). The caller has checked the order and sets the state."""
+    if not await _rekey(db, job):
+        return None
+    card = job.used_card_id or job.card_id
+    job.progress = progress.new_attempt(job.progress, ref=ref, card=card, by=by, now=now)
+    job.upstream_ref = job.upstream_status = None
+    job.maybe_sent, job.first_sent_at = False, None
+    job.card_id = job.card_last4 = job.used_card_id = job.used_last4 = None
+    job.card_candidates = job.card_candidates_at = job.card_wait_since = None
+    topups.forget(job)
+    return card or ""
+
+
+async def _other_range(
+    ctx: ProcurementContext, db: AsyncSession, job: ProcurementJob, res: Result, lease: Lease
+) -> bool:
+    """ADR-098: the payment page refused the CARD, nothing was charged, and the supplier picks
+    from several ranges: the order is tried once more there with a card of another range, before
+    another supplier gets it. Once per order. True when the new attempt is queued."""
+    offer = lease.spec.offer
+    code = progress.last_failure_code(job.progress)
+    last4 = job.used_last4 or job.card_last4
+    if (
+        lease.ref.adapter != "zovocard"
+        or offer.params.get("card_mode", "fixed") == "fixed"
+        or not ranges.blocked_card(code)
+        or progress.last_problem(job.progress) in progress.CARD_INNOCENT
+        or progress.engine_retried(job.progress)
+        or not job.upstream_ref
+    ):
+        return False
+    now = utcnow()
+    await _note_failure(ctx, db, job, count=False)
+    if await _begin_attempt(db, job, job.upstream_ref, progress.BY_ENGINE, now) is None:
+        return False
+    job.step, job.attempts, job.error_code = "submit", 0, None
+    job.preflight_expires_at, job.next_poll_at = None, now
+    await _transition(db, job, "queued", "other_card_range", severity="warning")
+    await audit(
+        db,
+        tenant_id=job.tenant_id,
+        action="procurement.card_range_switched",
+        target=f"procurement_job:{job.id}",
+        detail={
+            "order_id": str(job.order_id),
+            "supplier": lease.ref.code,
+            "product": routing.product_of(offer.params),
+            "range": res.card_range,
+            "last4": last4,
+            "code": clean_detail(code or ""),
+        },
+        severity="warning",
+    )
+    return True
+
+
 async def _switch_source(
     ctx: ProcurementContext,
     db: AsyncSession,
@@ -1329,6 +1396,8 @@ async def _switch_source(
     if ref:
         if not res.precharge_clean or code != "order_failed_precharge":
             return False
+        if await _other_range(ctx, db, job, res, lease):
+            return True
         await _note_failure(ctx, db, job)
         if progress.last_problem(job.progress) == "session":
             adapters = CHECKS_FIRST
@@ -1760,6 +1829,9 @@ async def _lease(ctx: ProcurementContext, job_id: uuid.UUID, tenant_id: uuid.UUI
                 | await routing.blocked_cards(
                     ctx.redis, offer.supplier_id, routing.product_of(offer.params)
                 ),
+                failed=progress.avoided_cards(job.progress),
+                other_range=offer.ref.adapter == "zovocard"
+                and progress.engine_retried(job.progress),
             )
             if job.kind == "direct"
             and (
@@ -2523,7 +2595,10 @@ async def _apply_precheck(
     elif res.error_code in dr.MANUAL_NOW and job.kind == "direct":
         # ADR-048 (owner 2026-11-19): no card / no money / no price for a PAID order: another
         # source if one is usable, else staff at once (never the 30-minute card wait)
-        await _set_check(db, job, False)
+        if res.error_code == dr.NO_OTHER_RANGE:
+            await _note_failure(ctx, db, job)  # the order did fail there (:func:`_other_range`)
+        else:
+            await _set_check(db, job, False)
         await topups.void_planned(db, job)
         await _failover(ctx, db, job, order, res.error_code or dr.FUNDS_INSUFFICIENT)
     else:
@@ -3546,16 +3621,10 @@ async def start_new_attempt(
         if goes_on:
             job.progress = progress.continued(job.progress, ref=ref or "", by=by, now=now)
         elif ref is not None:
-            if not await _rekey(db, job):
+            card = await _begin_attempt(db, job, ref, by, now)
+            if card is None:
                 await db.rollback()
                 return "attempts_used"
-            card = job.used_card_id or job.card_id
-            job.progress = progress.new_attempt(job.progress, ref=ref, card=card, by=by, now=now)
-            job.upstream_ref = job.upstream_status = None
-            job.maybe_sent, job.first_sent_at = False, None
-            job.card_id = job.card_last4 = job.used_card_id = job.used_last4 = None
-            job.card_candidates = job.card_candidates_at = job.card_wait_since = None
-            topups.forget(job)
         job.preflight_expires_at = job.next_poll_at = None
         job.step, job.attempts, job.error_code = "submit", 0, NEW_ATTEMPT_READY
         if by == "buyer":

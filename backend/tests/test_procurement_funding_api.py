@@ -16,8 +16,9 @@ async def test_read_defaults_off_with_the_owners_card_ranges(env):
     assert r.status_code == 200, r.text
     st = r.json()["settings"]
     assert st["auto_recharge"] is False
-    assert st["bin_priority"][:2] == ["532604", "537882"]
-    assert st["bin_priority_by_product"] == {"gemini": ["545020", "558325"]}  # Google Pay: HK
+    assert st["bin_priority"][:3] == ["486555", "446602", "532604"]
+    assert st["bin_blocked"] == ["558325", "545020"] and st["bins_by_results"] is True
+    assert st["bin_priority_by_product"]["gemini"][0] == "533347"  # Google Pay: HK
     assert r.json()["today"]["spent_usd"] == "0.00" and r.json()["topups"] == []
 
 
