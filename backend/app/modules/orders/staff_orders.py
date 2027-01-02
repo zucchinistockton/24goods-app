@@ -12,10 +12,13 @@ staff are told about every order. Nothing here ever returns or logs the customer
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import logging
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from statistics import median
@@ -55,6 +58,7 @@ _NAMESPACE = uuid.UUID("0d6a1c52-51c8-4f0e-8a3e-7b1f5f2f9c64")
 PER_HOUR, PER_DAY = (20, 3600), (60, 86400)
 SAME_ACCOUNT_S = 24 * 3600
 MAX_ACCOUNT_CHARS = 200_000
+BUSY_S, WAIT_TURNS, WAIT_TURN_S = 90, 180, 0.25  # longer than an account check can take (40 s)
 # what a customer has to give, by the product the supplier is asked for
 NEEDS = {
     "telegram": "Telegram user name",
@@ -183,12 +187,43 @@ async def _own(db: AsyncSession, tenant_id: uuid.UUID, oid: uuid.UUID) -> Order 
     )
 
 
+@asynccontextmanager
+async def _one_at_a_time(redis: Any, oid: uuid.UUID) -> AsyncIterator[None]:
+    """Two requests with one key at the same moment would wait for each other in the database (one
+    holds the order's id, the other the audit log): the second one starts when the first is done
+    and finds its order. Should the lock run out, the order's id still allows one order only."""
+    key, mine = f"staff-order:key:{oid}", uuid.uuid4().hex
+    for _ in range(WAIT_TURNS):
+        if await redis.set(key, mine, ex=BUSY_S, nx=True):
+            break
+        await asyncio.sleep(WAIT_TURN_S)
+    else:
+        raise Conflict("This order is being placed right now: ask again", code="in_progress")
+    try:
+        yield
+    finally:
+        if await redis.get(key) == mine.encode():
+            await redis.delete(key)
+
+
 async def place(
     db: AsyncSession, res: Resources, staff: User, body: StaffOrderIn, ip: str | None
 ) -> tuple[Order, bool]:
     """Create and start the order; ``False`` = this key already has one (nothing was done)."""
+    oid = uuid.uuid5(_NAMESPACE, f"{staff.tenant_id}:{body.key}")
+    async with _one_at_a_time(res.redis, oid):
+        return await _place(db, res, staff, body, ip, oid)
+
+
+async def _place(
+    db: AsyncSession,
+    res: Resources,
+    staff: User,
+    body: StaffOrderIn,
+    ip: str | None,
+    oid: uuid.UUID,
+) -> tuple[Order, bool]:
     tid, staff_id = staff.tenant_id, staff.id
-    oid = uuid.uuid5(_NAMESPACE, f"{tid}:{body.key}")
     order = await _own(db, tid, oid)
     if order is not None and order.status != "pending_payment":
         return order, False

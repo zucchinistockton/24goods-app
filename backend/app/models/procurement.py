@@ -126,11 +126,8 @@ class ProcurementJob(Base):
     # known to have opened nothing
     card_open_seq: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     card_open_issuer: Mapped[str | None] = mapped_column(String(32))
-    # 0047 (ADR-066): a dedicated card that was frozen instead of deleted rests until this moment
-    # (NULL = nothing to wait for: it is reusable already, was deleted, or never existed)
+    # 0047, 0052 (ADR-066, ADR-079): unused since ADR-096, every zzshu order gets a new card
     card_hold_until: Mapped[datetime | None]
-    # 0052 (ADR-079): when the frozen dedicated card became reusable - the next zzshu order may
-    # unfreeze it instead of paying to open a new one. NULL = nothing to reuse.
     card_kept_at: Mapped[datetime | None]
     # 0038 (ADR-048): the top-up (USD) planned for the picked card before the order
     fund_amount: Mapped[Decimal | None] = mapped_column(AMOUNT)
