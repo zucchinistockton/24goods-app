@@ -121,6 +121,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "event_direct_verify": True,
         "event_gateway_down": True,
         "event_large_payment": True,
+        "event_supplier": True,
         # buyer-side defaults for chat alerts (review-v11 W2); the buyer's own choice wins
         "buyer_sound": True,
         "buyer_desktop": False,

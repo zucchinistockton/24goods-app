@@ -1,7 +1,8 @@
 """Avanfinity API client: transport and SMS (ADR-090; fields from its OpenAPI file 2026-11-01).
 
 * ``{base}/sms/...`` with JSON, ``X-App-Id`` and ``X-App-Secret``. Failures are
-  ``{"error", "errorCode", "requestId"}``; only the machine code is kept.
+  ``{"error", "errorCode", "requestId"}``; the machine code is kept, the text is
+  only logged (cleaned).
 * Buying takes a quote (60 s, free) and an order with an ``Idempotency-Key``. The wallet is charged
   when the order is accepted (``buying``); the phone number follows. A number that comes after we
   stopped waiting is given back by :meth:`unused` and the engine's stray pass.
@@ -166,7 +167,8 @@ class AvanfinityClient:
         kind = raw if isinstance(raw, str) and _CODE_RE.fullmatch(raw) else None
         code, outcome = _verdict(r.status_code, kind, unsure)
         what = re.sub(r"/([0-9a-fA-F-]{8,}|\d+)", "/{id}", path)
-        log.info("avanfinity %s %s -> %s %s", method, what, r.status_code, kind)
+        why = _said(j.get("error")) if isinstance(j, dict) else ""
+        log.info("avanfinity %s %s -> %s %s %s", method, what, r.status_code, kind, why)
         raise SmsError(code, outcome=outcome, status=r.status_code, error_code=code)
 
     @staticmethod
@@ -306,6 +308,14 @@ class AvanfinityClient:
 
     async def finish(self, upstream_id: str) -> None:
         await self.call("POST", f"/sms/orders/{_ext(upstream_id)}/finish", write=True)
+
+
+def _said(text: Any) -> str:
+    """The supplier's own explanation of a refusal, for our log only: no addresses, no long numbers
+    or tokens, one short line."""
+    s = re.sub(r"\S+@\S+", "<mail>", str(text or ""))
+    s = re.sub(r"[A-Za-z0-9_+/=-]{24,}|\d{7,}", "<x>", s)
+    return " ".join(s.split())[:200]
 
 
 def _verdict(status: int, kind: str | None, unsure: Outcome) -> tuple[str, Outcome]:

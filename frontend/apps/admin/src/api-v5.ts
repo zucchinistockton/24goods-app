@@ -129,11 +129,12 @@ export interface NotificationsCfg {
   event_direct_verify: boolean
   event_gateway_down: boolean
   event_large_payment: boolean
+  event_supplier?: boolean
   /** v11 W2: defaults for the buyer's chat alerts (the buyer's own choice wins). */
   buyer_sound?: boolean
   buyer_desktop?: boolean
 }
-export const TG_EVENTS = ['order_paid', 'chat_message', 'after_sales', 'payment_review', 'reseller_application', 'low_stock', 'direct_verify', 'gateway_down', 'large_payment'] as const
+export const TG_EVENTS = ['order_paid', 'chat_message', 'after_sales', 'payment_review', 'reseller_application', 'low_stock', 'direct_verify', 'gateway_down', 'large_payment', 'supplier'] as const
 export interface AuditCfg {
   retention_days: number
 }

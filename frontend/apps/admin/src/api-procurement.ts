@@ -674,6 +674,9 @@ export interface FundingSettings {
   zzshu_card_margin_pct: string
   /** owner 2026-11-25: Telegram alert when card.zzshu.pro points drop to this (0-1000; 0 = off) */
   zzshu_points_alert: number
+  /** ADR-097: a supplier may ask this much more than the source's cost; the larger of the two counts (0-50) */
+  price_tolerance_pct?: string
+  price_tolerance_usd?: string
   daily_cap_usd: string
   per_topup_max_usd: string
   bin_priority: string[]

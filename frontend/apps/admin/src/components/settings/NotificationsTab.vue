@@ -58,6 +58,7 @@ async function save() {
         event_direct_verify: f.events.direct_verify,
         event_gateway_down: f.events.gateway_down,
         event_large_payment: f.events.large_payment,
+        event_supplier: f.events.supplier,
         buyer_sound: f.buyerSound,
         buyer_desktop: f.buyerDesktop,
       },

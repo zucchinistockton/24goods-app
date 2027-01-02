@@ -442,6 +442,9 @@ async def test_backup_gives_the_number(env, two, why):
         "SELECT detail->>'supplier' FROM audit_log WHERE action = 'sms.buy_refused' LIMIT 1"
     )
     assert detail == "smspool"
+    used = "SELECT concat(detail->>'from', ' ', detail->>'to', ' ', detail->>'country') "
+    used += "FROM audit_log WHERE action = 'sms.backup_used'"
+    assert await env.scalar(used) == "smspool herosms 182"  # staff get a message
 
 
 async def test_stock_counts_both_and_names_the_backup(env, two):

@@ -213,6 +213,7 @@ class NotificationsIn(BaseModel):
     event_direct_verify: bool | None = None
     event_gateway_down: bool | None = None
     event_large_payment: bool | None = None
+    event_supplier: bool | None = None
     buyer_sound: bool | None = None
     buyer_desktop: bool | None = None
 

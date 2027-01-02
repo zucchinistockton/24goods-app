@@ -34,6 +34,7 @@ import logging
 import re
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
@@ -43,6 +44,7 @@ from sqlalchemy import delete, func, insert, select, text, update
 from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core import funding as fs
 from app.core.audit import audit
 from app.core.cardvault import CardContext
 from app.core.db import set_tenant, tenant_session
@@ -1042,7 +1044,7 @@ def _spec(
     job: ProcurementJob,
     offer: OfferRow,
     mode: str,
-    tolerance: float = 0.10,
+    tol: Decimal = Decimal(0),
     funding: FundingPolicy | None = None,
     upgrade_usd: Decimal | None = None,
     cancel_renewal: bool = False,
@@ -1050,7 +1052,6 @@ def _spec(
     avoid_cards: tuple[str, ...] = (),
 ) -> JobSpec:
     voiding = mode in ("void", "dvoid")
-    tol = Decimal(str(tolerance))
     bound = (
         Money(offer.cost_estimate * (1 + tol), "USD")
         if offer.kind == "direct" and offer.cost_estimate is not None and offer.currency == "USD"
@@ -1080,6 +1081,13 @@ def _spec(
         card_open=card_open,
         avoid_cards=avoid_cards,
     )
+
+
+async def _tolerance(db: AsyncSession, job: ProcurementJob, offer: OfferRow) -> Decimal:
+    """How much more than the source's cost the supplier may ask now (ADR-097, funding settings)."""
+    if offer.kind != "direct":
+        return Decimal(0)
+    return fs.price_tolerance(await topups.settings_of(db, job.tenant_id), offer.cost_estimate)
 
 
 def _card_open_state(ctx: ProcurementContext, job: ProcurementJob) -> CardOpenState:
@@ -1166,9 +1174,12 @@ async def _failover(
     ip: str | None = None,
     settled: bool = False,
     adapters: frozenset[str] | None = None,
+    facts: Mapping[str, Any] | None = None,
 ) -> None:
     """Move a job to its next source. ``settled`` is set ONLY by :func:`_switch_source`: the job
-    holds a supplier order that is over and provably charged nothing. ``adapters``: only these."""
+    holds a supplier order that is over and provably charged nothing. ``adapters``: only these.
+    Every automatic move leaves one ``procurement.precharge_failover`` row (``facts`` added to it),
+    which the API turns into a Telegram message (ADR-097)."""
     if (job.maybe_sent or job.upstream_ref) and not settled:
         # another supplier is only ever tried when the first one is known to have done nothing
         await _needs_manual(db, job, f"maybe_sent:{reason}")
@@ -1182,6 +1193,7 @@ async def _failover(
         await _needs_manual(db, job, f"no_source:{reason}")
         return
     nxt = cands[0]
+    before, left = job.offer_id, await _offer_any(db, job) if job.offer_id else None
     job.offer_id, job.supplier_id = nxt.id, nxt.supplier_id
     # a fresh key for a supplier that never saw the old one; the old key is never reused
     job.idempotency_key = job_idempotency_key(job.id.hex, f"s{len(tried) + 1}")
@@ -1202,14 +1214,36 @@ async def _failover(
     await _transition(
         db, job, "queued", f"failover:{reason}", actor_id=actor_id, actor_role=actor_role, ip=ip
     )
+    if actor_id is not None:
+        return  # staff moved it by hand: they know
+    await audit(
+        db,
+        tenant_id=job.tenant_id,
+        action="procurement.precharge_failover",
+        target=f"procurement_job:{job.id}",
+        detail={
+            "order_id": str(job.order_id),
+            "from": left.ref.code if left else None,
+            "to": nxt.ref.code,
+            "from_offer": str(before) if before else None,
+            "to_offer": str(nxt.id),
+            "code": clean_detail(reason),
+            **(facts or {}),
+        },
+        severity="warning",
+    )
 
 
 async def _note_failure(ctx: ProcurementContext, db: AsyncSession, job: ProcurementJob) -> None:
-    """One supplier order that failed without a charge. The third in a row puts the source behind
-    the others (:mod:`app.procurement.routing`) and leaves one audit row, which alerts staff."""
+    """One order the supplier did not do, without a charge. The third in a row puts the source
+    behind the others (:mod:`app.procurement.routing`) and leaves one audit row, which alerts
+    staff. A card whose checkout was blocked is not used for this product again."""
     if job.supplier_id is None or progress.last_problem(job.progress) in progress.CARD_INNOCENT:
         return  # the buyer's own account was refused: it says nothing about the supplier
     product = await _product_of(db, job)
+    card = job.used_card_id or job.card_id
+    if card and progress.last_failure_code(job.progress) in routing.CARD_BLOCKED:
+        await routing.block_card(ctx.redis, job.supplier_id, product, card)
     if moved := await routing.failed(ctx.redis, job.supplier_id, product):
         await audit(
             db,
@@ -1253,6 +1287,12 @@ STAYS = frozenset(
         "create_unconfirmed", "credit_plan_required", "plan_required",
     }
 )  # fmt: skip
+# ... and refusals that are about our money there, this one plan or this one account: no mark
+# against the supplier
+NOT_BROKEN = dr.MANUAL_NOW | {
+    "quote_over_bound", "upgrade_over_bound", "upgrade_unavailable", "quote_unavailable",
+    "half_price_not_offered", "not_purchasable", "supplier_cooldown",
+}  # fmt: skip
 # sources that check the sign-in before anything is paid or opened
 CHECKS_FIRST = frozenset({"zovocard", "avanfinity"})
 
@@ -1296,32 +1336,23 @@ async def _switch_source(
         return False
     elif _sign_in_refused(code):
         adapters = CHECKS_FIRST
+    elif code not in NOT_BROKEN:
+        await _note_failure(ctx, db, job)
     tried = [*list(job.tried_offer_ids or []), *([job.offer_id] if job.offer_id else [])]
     cands = await pick_candidates(ctx, db, order, tried)
     if not any(adapters is None or c.ref.adapter in adapters for c in cands):
         return False  # no other source: the job goes to staff as before
     reason = "precharge_failed" if ref else (code or "refused")
-    await _failover(ctx, db, job, order, reason, settled=bool(ref), adapters=adapters)
+    facts = {
+        "from_ref": clean_detail(ref or "") or None,
+        "code": clean_detail(code or reason),
+        "vendor": clean_detail(res.detail or ""),
+        "problem": progress.last_failure_code(job.progress) if ref else None,
+    }
+    await _failover(ctx, db, job, order, reason, settled=bool(ref), adapters=adapters, facts=facts)
     if job.state != "queued" or job.offer_id == before:  # (cannot happen: checked above)
         return job.state == "needs_manual"
     to = (await _offer_any(db, job)) if job.offer_id else None
-    await audit(
-        db,
-        tenant_id=job.tenant_id,
-        action="procurement.precharge_failover",
-        target=f"procurement_job:{job.id}",
-        detail={
-            "order_id": str(job.order_id),
-            "from": lease.ref.code,
-            "to": to.ref.code if to else None,
-            "from_ref": clean_detail(ref or "") or None,
-            "from_offer": str(before),
-            "to_offer": str(job.offer_id),
-            "code": clean_detail(code),
-            "vendor": clean_detail(res.detail or ""),
-        },
-        severity="warning",
-    )
     _record_progress(
         job,
         {
@@ -1330,7 +1361,7 @@ async def _switch_source(
                     "tid": f"failover-{ref or job.idempotency_key}"[:64],
                     "cat": "failover",
                     "code": "precharge_failover",
-                    "msg": f"{lease.ref.code}: not charged, {clean_detail(code)}. "
+                    "msg": f"{lease.ref.code}: not charged, {facts['problem'] or facts['code']}. "
                     f"Sent to the next source: {to.ref.code if to else '-'}",
                 }
             ]
@@ -1469,7 +1500,7 @@ async def _lease_detached(
     job.next_poll_at = job.lease_until = now + timedelta(seconds=ctx.settings.job_lease_s)
     lease = Lease(
         job.id, job.tenant_id, mode, job.state, job.step, job.idempotency_key,
-        _spec(job, offer, mode, ctx.settings.direct_quote_tolerance), offer.ref, job.order_id, True,
+        _spec(job, offer, mode, await _tolerance(db, job, offer)), offer.ref, job.order_id, True,
     )  # fmt: skip
     await db.commit()
     return lease
@@ -1488,7 +1519,7 @@ async def _lease_watch(
     job.next_poll_at = job.lease_until = now + timedelta(seconds=ctx.settings.job_lease_s)
     lease = Lease(
         job.id, job.tenant_id, "watch", job.state, job.step, job.idempotency_key,
-        _spec(job, offer, "query", ctx.settings.direct_quote_tolerance), offer.ref, job.order_id,
+        _spec(job, offer, "query", await _tolerance(db, job, offer)), offer.ref, job.order_id,
         True,
     )  # fmt: skip
     await db.commit()
@@ -1725,7 +1756,10 @@ async def _lease(ctx: ProcurementContext, job_id: uuid.UUID, tenant_id: uuid.UUI
                 offer.supplier_id,
                 now,
                 exclude_job=job.id,
-                avoid=progress.avoided_cards(job.progress),
+                avoid=progress.avoided_cards(job.progress)
+                | await routing.blocked_cards(
+                    ctx.redis, offer.supplier_id, routing.product_of(offer.params)
+                ),
             )
             if job.kind == "direct"
             and (
@@ -1738,7 +1772,7 @@ async def _lease(ctx: ProcurementContext, job_id: uuid.UUID, tenant_id: uuid.UUI
             job,
             offer,
             mode,
-            ctx.settings.direct_quote_tolerance,
+            await _tolerance(db, job, offer),
             policy,
             await _upgrade_usd(db, job) if job.kind == "direct" else None,
             cancel_renewal=(
@@ -1750,7 +1784,7 @@ async def _lease(ctx: ProcurementContext, job_id: uuid.UUID, tenant_id: uuid.UUI
             card_open=(
                 _card_open_state(ctx, job) if _dedicated(offer) and mode == "submit" else None
             ),
-            avoid_cards=await _other_cards(db, job, offer) if _supplier_picks(offer) else (),
+            avoid_cards=await _other_cards(ctx, db, job, offer) if _supplier_picks(offer) else (),
         )
         lease = Lease(
             job.id, job.tenant_id, mode, job.state, job.step, job.idempotency_key,
@@ -1841,9 +1875,12 @@ def _supplier_picks(offer: OfferRow) -> bool:
     return offer.ref.adapter == "avanfinity" and "card_id" not in offer.params
 
 
-async def _other_cards(db: AsyncSession, job: ProcurementJob, offer: OfferRow) -> tuple[str, ...]:
+async def _other_cards(
+    ctx: ProcurementContext, db: AsyncSession, job: ProcurementJob, offer: OfferRow
+) -> tuple[str, ...]:
     """Cards at this supplier that it must not take for ``job``: the ones a source of another
-    product names as its own (the Telegram card), and the ones that already failed this order."""
+    product names as its own (the Telegram card), the ones that already failed this order, and the
+    ones whose checkout for this product was blocked."""
     named = await db.scalars(
         select(SupplierOffer.params["card_id"].astext)
         .where(
@@ -1853,7 +1890,12 @@ async def _other_cards(db: AsyncSession, job: ProcurementJob, offer: OfferRow) -
         )
         .distinct()
     )
-    return tuple(sorted({c for c in named if c} | progress.avoided_cards(job.progress)))
+    blocked = await routing.blocked_cards(
+        ctx.redis, offer.supplier_id, routing.product_of(offer.params)
+    )
+    # (the supplier takes eight at most: the named ones come first)
+    mine = sorted({c for c in named if c})
+    return (*mine, *sorted((progress.avoided_cards(job.progress) | blocked) - set(mine)))
 
 
 def _auto_card(offer: OfferRow) -> bool:
@@ -2827,7 +2869,9 @@ async def _apply(ctx: ProcurementContext, lease: Lease, res: Result) -> None:
             await db.commit()
             return
         if lease.ref.adapter == "zzshu" and job.kind == "direct":
-            await _zzshu_card(db, job, res, lease.mode, now)
+            pol = lease.spec.offer.funding
+            first = next(iter(pol.card_issuers), None) if pol else None
+            await _zzshu_card(db, job, res, lease.mode, now, first)
         if problem := await _reported_card_problem(db, job, res, lease):
             await _card_discrepancy(db, job, problem, res.card_id)
             await db.commit()
@@ -2906,7 +2950,15 @@ async def _apply(ctx: ProcurementContext, lease: Lease, res: Result) -> None:
             return
         if o is Outcome.OK:
             if job.kind == "direct" and job.supplier_id is not None:
-                await routing.worked(ctx.redis, job.supplier_id, await _product_of(db, job))
+                product = await _product_of(db, job)
+                if await routing.worked(ctx.redis, job.supplier_id, product):
+                    await audit(
+                        db,
+                        tenant_id=job.tenant_id,
+                        action="procurement.supplier_recovered",
+                        target=f"supplier:{job.supplier_id}",
+                        detail={"product": product, "order_id": str(job.order_id)},
+                    )
                 if res.points_cost is not None:
                     await keep_points_cost(db, job.tenant_id, job.supplier_id, res.points_cost)
             await _fulfil(ctx, db, job, order, res)
@@ -3019,7 +3071,12 @@ def _issuer_of(card_id: str | None) -> str:
 
 
 async def _zzshu_card(
-    db: AsyncSession, job: ProcurementJob, res: Result, mode: str, now: datetime
+    db: AsyncSession,
+    job: ProcurementJob,
+    res: Result,
+    mode: str,
+    now: datetime,
+    first_issuer: str | None = None,
 ) -> None:
     """ADR-054: what staff and support see of a zzshu order's dedicated card: its id and last four
     (never a number), what was loaded and what went back to the wallet, in the job record, the
@@ -3063,6 +3120,15 @@ async def _zzshu_card(
             action="procurement.zzshu_card_unconfirmed",
             target=f"procurement_job:{job.id}",
             detail={"order_id": str(job.order_id), "issuer": "vmcardio", "request_id": rid},
+            severity="warning",
+        )
+    if res.card_loaded is not None and first_issuer and issuer != first_issuer:
+        await audit(
+            db,
+            tenant_id=job.tenant_id,
+            action="procurement.issuer_switched",
+            target=f"procurement_job:{job.id}",
+            detail={"order_id": str(job.order_id), "from": first_issuer, "to": issuer},
             severity="warning",
         )
     if res.card_loaded is not None:
@@ -3387,7 +3453,7 @@ async def direct_order_state(
         offer = await _offer_any(db, job)
         # ADR-066: report only. The card is the engine's to finish (and this runs for staff)
         spec = (
-            replace(_spec(job, offer, "query", ctx.settings.direct_quote_tolerance), read_only=True)
+            replace(_spec(job, offer, "query", await _tolerance(db, job, offer)), read_only=True)
             if offer
             else None
         )
@@ -3446,9 +3512,7 @@ async def start_new_attempt(
         if ref is not None and offer.ref.adapter not in CHECKS_FIRST:
             return "not_possible"
         goes_on = job.error_code == progress.SESSION_NEEDED
-        spec = replace(
-            _spec(job, offer, "query", ctx.settings.direct_quote_tolerance), read_only=True
-        )
+        spec = replace(_spec(job, offer, "query", await _tolerance(db, job, offer)), read_only=True)
         await db.rollback()
     if ref is not None:
         try:

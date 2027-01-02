@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import re
+import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from decimal import ROUND_CEILING, Decimal
 from typing import Any
@@ -43,6 +45,8 @@ from app.suppliers.direct_credential import mask_email
 from app.suppliers.sms import money
 from app.suppliers.zovocard.direct import COST_UNKNOWN, CREDIT_PLANS, FUNDS_INSUFFICIENT
 
+log = logging.getLogger("app.suppliers.avanfinity")
+
 # our plan key -> theirs
 PLANS = {
     "go": "go",
@@ -60,7 +64,13 @@ CURRENCIES = {
 PAID_PLANS = ("plus", "pro", "business", "team", "enterprise")
 CALL_TIMEOUT_S = 35.0  # the provider gives up after 30 s by itself
 CHECK_TIMEOUT_S = 30.0
-ORDER_TRIES = 2  # a quote that ran out between the two calls is asked for once more
+ORDER_TRIES = 4  # calls that may order; each of them has a key of its own
+ORDER_BUDGET_S = 40.0  # no further try after this long (the engine's lease lasts 120 s)
+# What the card is loaded with on top of the price. The supplier names it with each quote and its
+# own pages use 1 USD without a name; its documentation says "at least 3". On 2027-01-02 it refused
+# the documented amount (``AUTO_CARD_AMOUNT_CHANGED``), so the other one is the second try.
+BUFFER, BUFFER_DOCUMENTED = Decimal(1), Decimal(3)
+AMOUNT_REFUSED = "AUTO_CARD_AMOUNT_CHANGED"
 LIST_SIZE = "100"
 CENT, FEE_STEP = Decimal("0.01"), Decimal("0.0001")
 MAX_CARD_EXTRA = Decimal(2)  # opening a card may cost at most this (USD)
@@ -166,7 +176,7 @@ def read_quote(pre: Mapping[str, Any], spec: GptSpec) -> Quote | str:
     return Quote(
         token,
         usd,
-        max(money(pre.get("fundingBufferUsd")) or Decimal(3), Decimal(3)),
+        money(pre.get("fundingBufferUsd")) or BUFFER,
         str(pre.get("route") or "primary"),
     )
 
@@ -178,6 +188,12 @@ def _price(table: Mapping[str, Any], spec: GptSpec) -> Decimal | None:
         n = int(spec.plan.removeprefix("credits_"))
         usd = (each * n / 250).quantize(Decimal("1e-8"), ROUND_CEILING) if each else None
     return usd if usd is not None and usd > 0 else None
+
+
+def funding_ways(buffer: Decimal) -> tuple[tuple[Decimal, bool], ...]:
+    """How to ask for the card, best first: ``(buffer, may reuse a card of ours)``."""
+    other = BUFFER if buffer == BUFFER_DOCUMENTED else BUFFER_DOCUMENTED
+    return ((buffer, True), (other, True), (buffer, False))
 
 
 def uncharged(order: Mapping[str, Any]) -> bool:
@@ -241,7 +257,7 @@ class ChatGptOrders:
         card, fee = best_card(products), money(row.get("customerServiceFee"))
         if card is None or fee is None:
             return Availability(False, "not_purchasable", checked_at=now)
-        if wallet < self._needs(card, cost, Decimal(3), fee):
+        if wallet < self._needs(card, cost, BUFFER_DOCUMENTED, fee):
             return Availability(False, FUNDS_INSUFFICIENT, checked_at=now)
         return Availability(True, cost_estimate=Money(cost, "USD"), checked_at=now)
 
@@ -312,21 +328,25 @@ class ChatGptOrders:
         limit = bound.amount
         if job.upgrade_max_usd is not None:
             limit = min(limit, job.upgrade_max_usd * (1 + job.quote_tolerance))
+        way, started = 0, time.monotonic()
         for n in range(ORDER_TRIES):
-            res, again = await self._order(job, spec, limit, n)
-            if not again:
+            res, again = await self._order(job, spec, limit, n, way)
+            if again == AMOUNT_REFUSED:
+                way += 1
+            if again is None or way > 2 or time.monotonic() - started > ORDER_BUDGET_S:
                 break
         return res
 
     async def _order(
-        self, job: JobSpec, spec: GptSpec, limit: Decimal, n: int
-    ) -> tuple[Result, bool]:
-        """Quote and order once. ``True`` = the quote ran out in between and no order exists."""
+        self, job: JobSpec, spec: GptSpec, limit: Decimal, n: int, way: int
+    ) -> tuple[Result, str | None]:
+        """Quote and order once. The second value: why asking again makes sense (the quote ran out
+        in between, or the card amount was refused); no order exists then."""
         credential = str(job.credential)
         mask = _own_mask(credential)
 
-        def no(code: str, kind: Outcome = Outcome.FATAL, **kw: Any) -> tuple[Result, bool]:
-            return Result(kind, error_code=code, account_mask=mask, **kw), False
+        def no(code: str, kind: Outcome = Outcome.FATAL, **kw: Any) -> tuple[Result, None]:
+            return Result(kind, error_code=code, account_mask=mask, **kw), None
 
         try:
             plans, pre = await asyncio.gather(
@@ -351,10 +371,11 @@ class ChatGptOrders:
             return no("not_purchasable")
         if quote.usd + fee > limit:
             return no("quote_over_bound", detail=clean_detail(f"quote_{quote.usd + fee:.2f}"))
-        if wallet < self._needs(card, quote.usd, quote.buffer, fee):
+        buffer, reuse = funding_ways(quote.buffer)[way]
+        if wallet < self._needs(card, quote.usd, buffer, fee):
             return no(FUNDS_INSUFFICIENT)
         key = job.idempotency_key + (f":{n + 1}" if n else "")
-        load = card.load(quote.usd, quote.buffer)
+        load = card.load(quote.usd, buffer)
         body: dict[str, Any] = {
             "cardId": 0,
             "plan": spec.plan,
@@ -372,8 +393,11 @@ class ChatGptOrders:
                 "quoteCountry": spec.country,
                 "quoteCurrency": spec.currency,
                 "quotedAmountUsd": str(quote.usd),
-                "reuseExisting": True,
-                "excludedCardIds": [int(c) for c in job.avoid_cards if c.isdigit()][:8],
+                "reuseExisting": reuse,
+                # (the supplier wants this list empty when it may not reuse a card)
+                "excludedCardIds": [int(c) for c in job.avoid_cards if c.isdigit()][:8]
+                if reuse
+                else [],
             },
         }
         if spec.half:
@@ -386,10 +410,19 @@ class ChatGptOrders:
         try:
             sent = await self._send(body, key)
         except SupplierError as exc:
+            if exc.reason == AMOUNT_REFUSED:
+                log.info(
+                    "avanfinity card amount refused plan=%s country=%s price=%.2f load=%.2f "
+                    "named_buffer=%s reuse=%s",
+                    spec.plan, spec.country, quote.usd, load, quote.buffer, reuse,
+                )  # fmt: skip
+                res, again = await self._settle(exc, spec, job, mask, cost)
+                figures = f"price_{quote.usd:.2f}_load_{load:.2f}"
+                return replace(res, detail=clean_detail(figures)) if again else res, again
             return await self._settle(exc, spec, job, mask, cost)
         finally:
             body.clear()
-        return self._result(sent, spec, job, mask=mask, cost=cost), False
+        return self._result(sent, spec, job, mask=mask, cost=cost), None
 
     async def _send(self, body: dict[str, Any], key: str) -> dict[str, Any]:
         """The one call that orders. Without an answer it is repeated once with the same key, which
@@ -413,24 +446,25 @@ class ChatGptOrders:
 
     async def _settle(
         self, exc: SupplierError, spec: GptSpec, job: JobSpec, mask: str | None, cost: Money
-    ) -> tuple[Result, bool]:
+    ) -> tuple[Result, str | None]:
         """The order call failed: does an order exist after all?"""
         if exc.outcome is Outcome.RETRYABLE:  # never reached the supplier, or "slow down"
-            return Result(Outcome.RETRYABLE, error_code=exc.reason, account_mask=mask), False
+            return Result(Outcome.RETRYABLE, error_code=exc.reason, account_mask=mask), None
         try:
             found = await self._find(job.idempotency_key)
         except SupplierError:
-            return Result(Outcome.AMBIGUOUS, error_code=exc.reason, account_mask=mask), False
+            return Result(Outcome.AMBIGUOUS, error_code=exc.reason, account_mask=mask), None
         if found is not None:
-            return self._result(found, spec, job, mask=mask, cost=cost), False
+            return self._result(found, spec, job, mask=mask, cost=cost), None
         if exc.outcome is Outcome.AMBIGUOUS or "IDEMPOTENCY" in exc.reason:
             # no answer and not listed (yet): looked up again before anything else is sent
-            return Result(Outcome.AMBIGUOUS, error_code=exc.reason, account_mask=mask), False
+            return Result(Outcome.AMBIGUOUS, error_code=exc.reason, account_mask=mask), None
         code = "half_price_not_offered" if exc.reason == "GPT_PROMO_INELIGIBLE" else exc.reason
         res = Result(
             Outcome.FATAL, error_code=_plain(code), account_mask=mask, no_order_verified=True
         )
-        return res, exc.reason in STALE_QUOTE
+        again = exc.reason in STALE_QUOTE or exc.reason == AMOUNT_REFUSED
+        return res, exc.reason if again else None
 
     async def _continue(self, job: JobSpec, spec: GptSpec) -> Result:
         """The order exists. When it waits for a fresh sign-in and the buyer gave one, hand it in:

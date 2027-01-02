@@ -229,6 +229,7 @@ export default {
       direct_verify: "ZovoCard direct order waits for Stripe verification (urgent, 180 s window)",
       gateway_down: "A payment gateway refuses or is unreachable, or none is left (throttled)",
       large_payment: "A payment above the gateway's 30-day largest (deposit may rise)",
+      supplier: "Suppliers: a backup was used, low balance, failures, and working again",
     },
     test: "Send test message",
     testOk: "Test message sent",

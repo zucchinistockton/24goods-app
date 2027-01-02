@@ -20,7 +20,7 @@ from app.core.db import tenant_session
 from app.core.errors import Unavailable
 from app.core.resources import Resources
 from app.models import Checkout, Message, Order, PaymentAttempt, Tenant
-from app.modules.payments import usdt
+from app.modules.payments import supplier_alerts, usdt
 from app.modules.payments.gateways import routed_resources
 from app.modules.payments.settle import NotifyOutcome, apply_checkout_payment, apply_order_payment
 from app.payments import bepusdt, epay
@@ -426,6 +426,7 @@ async def run(res: Resources) -> int:
             await alert_funding_cap(res, db, tid, now)
             await purge_overdue_sessions(res, db, tid)
             await alert_declining_offers(res, db, tid, now)
+            await supplier_alerts.alert_switches(res, db, tid, now)
             refs = list(
                 await db.scalars(
                     select(PaymentAttempt.local_ref)
@@ -660,13 +661,16 @@ async def alert_procurement_jobs(
     """review-v12 §3/§6: a procurement job that needs staff (FATAL, no source left, unresolved)
     or is stuck past 30 min raises the staff alert once (procurement has no Telegram token)."""
     from app.core import notify_tg
-    from app.models import ProcurementJob
+    from app.models import ProcurementJob, SupplierAccount
+    from app.suppliers.direct_progress import last_failure_code
 
     rows = list(
         (
             await db.execute(
                 select(ProcurementJob.id, ProcurementJob.order_id, ProcurementJob.state,
-                       ProcurementJob.error_code, ProcurementJob.kind)
+                       ProcurementJob.error_code, ProcurementJob.kind, ProcurementJob.progress,
+                       SupplierAccount.code)
+                .outerjoin(SupplierAccount, SupplierAccount.id == ProcurementJob.supplier_id)
                 .where(
                     ProcurementJob.tenant_id == tid,
                     or_(
@@ -684,7 +688,7 @@ async def alert_procurement_jobs(
         ).all()
     )  # fmt: skip
     await db.rollback()
-    for jid, oid, state, code, kind in rows:
+    for jid, oid, state, code, kind, doc, supplier in rows:
         if kind == "direct" and code in ("void_failed", "refunded_after_success"):
             # the subscription is on the buyer's account and cannot be undone through the API:
             # a staff decision (recover from the supplier, or accept the loss), once per job
@@ -716,6 +720,12 @@ async def alert_procurement_jobs(
             [
                 notify_tg.T("proc.job_stuck", job=str(jid)[:8], state=state, code=code or "stuck"),
                 notify_tg.T("proc.order_waits", order=str(oid)[:36]),
+                # ADR-097: who refused it, why and what to do
+                *(
+                    supplier_alerts.explain(last_failure_code(doc) or code, supplier, named=True)
+                    if kind == "direct" and supplier
+                    else []
+                ),
             ],
             link=notify_tg.admin_link(res, "orders"),
             once=(f"procurement_job:{jid}:{state}", 30 * 86400),
@@ -740,7 +750,6 @@ async def alert_declining_offers(
                         (
                             "procurement.offer_declining",
                             "procurement.cost_over_bound",
-                            "procurement.direct_cooldown",
                             "procurement.zzshu_card_unswept",
                         )
                     ),
@@ -755,13 +764,12 @@ async def alert_declining_offers(
     for aid, target, action in rows:
         key = {
             "procurement.cost_over_bound": "proc.cost_over",
-            "procurement.direct_cooldown": "proc.cooldown",
             "procurement.zzshu_card_unswept": "proc.zzshu_card",
         }.get(action, "proc.offer_off")
         notify_tg.notify_bg(
             res,
             tid,
-            "payment_review",
+            "supplier",
             [notify_tg.T(key, offer=str(target)[-8:])],
             link=notify_tg.admin_link(res, "orders"),
             once=(f"procurement:offer_off:{aid}", 7 * 86400),
@@ -839,7 +847,7 @@ async def alert_supplier_breakers(res: Resources, db: AsyncSession, tid: uuid.UU
         notify_tg.notify_bg(
             res,
             tid,
-            "payment_review",
+            "supplier",
             [
                 notify_tg.T("proc.supplier_paused", code=code, env=env),
                 notify_tg.T("proc.pause_reason", reason=reason or "unknown", kind=kind or "hard"),
@@ -858,12 +866,14 @@ SMS_WALLET_ALERT = Decimal(3)  # ADR-088: about five numbers; these accounts get
 async def alert_wallet_low(res: Resources, db: AsyncSession, tid: uuid.UUID, now: datetime) -> int:
     """ADR-049 (owner 2026-11-21): a ZovoCard / vmcardio production wallet below
     ``wallet_alert_usd`` (tenant funding settings, USD 60 by default) raises one staff alert per
-    6 hours while it stays low. Reads the balance procurement last recorded (fresh within 2 h);
+    6 hours while it stays low; ADR-097: an Avanfinity wallet too, once it pays for plans, and the
+    alert names the plans the balance does not cover.
+    Reads the balance procurement last recorded (fresh within 2 h);
     ``0`` switches it off. SMS suppliers have a fixed low limit; an account that was never topped
     up (balance 0) raises nothing."""
     from app.core import funding as fs
     from app.core import notify_tg
-    from app.models import SupplierAccount, Tenant
+    from app.models import SupplierAccount, SupplierOffer, Tenant
     from app.suppliers.sms import SMS_ADAPTERS
 
     raw = await db.scalar(select(Tenant.funding_settings).where(Tenant.id == tid))
@@ -893,28 +903,47 @@ async def alert_wallet_low(res: Resources, db: AsyncSession, tid: uuid.UUID, now
             ).all()
         )
     )
+    plans: dict[uuid.UUID, dict[str, Decimal]] = {}
+    for sid, params, cost in await db.execute(
+        select(SupplierOffer.supplier_id, SupplierOffer.params, SupplierOffer.cost_estimate)
+        .where(
+            SupplierOffer.tenant_id == tid,
+            SupplierOffer.supplier_id.in_([r[0] for r in rows]),
+            SupplierOffer.kind == "direct",
+            SupplierOffer.enabled.is_(True),
+            SupplierOffer.currency == "USD",
+            SupplierOffer.cost_estimate.is_not(None),
+        )
+        .order_by(SupplierOffer.cost_estimate)
+    ):
+        key = (params or {}).get("plan")
+        if (params or {}).get("product") != "telegram":  # (paid from its own card)
+            plans.setdefault(sid, {}).setdefault(supplier_alerts.PLANS.get(key, str(key)), cost)
     await db.rollback()
     n = 0
     bucket = f"{now:%Y%m%d}{now.hour // WALLET_ALERT_EVERY_H}"
     for sid, code, adapter, bal in rows:
-        is_sms = adapter in SMS_ADAPTERS
+        is_sms = adapter in SMS_ADAPTERS and sid not in plans
         limit = SMS_WALLET_ALERT if is_sms else cards
         if bal is None or Decimal(bal) >= limit or (is_sms and Decimal(bal) <= 0):
             continue
         n += 1
+        short = [p for p, cost in plans.get(sid, {}).items() if cost > Decimal(bal)]
         notify_tg.notify_bg(
             res,
             tid,
-            "payment_review",
+            "supplier",
             [
                 notify_tg.T(
                     "proc.wallet_low",
-                    code=code,
+                    code=supplier_alerts.name(code),
                     balance=f"{Decimal(bal):.2f}",
                     limit=f"{limit:.0f}",
                 ),
+                *([notify_tg.T("proc.wallet_short", plans=", ".join(short))] if short else []),
                 notify_tg.T("proc.sms_wallet_hint" if is_sms else "proc.wallet_low_hint"),
             ],
+            label=notify_tg.T("label.supplier_balance"),
             link=notify_tg.admin_link(res, "procurement"),
             once=(f"wallet_low:{sid}:{bucket}", WALLET_ALERT_EVERY_H * 3600),
         )
@@ -965,7 +994,7 @@ async def alert_zzshu_points_low(
         notify_tg.notify_bg(
             res,
             tid,
-            "payment_review",
+            "supplier",
             [
                 notify_tg.T("proc.points_low", points=pts, limit=limit),
                 notify_tg.T("proc.points_low_hint"),
@@ -1017,7 +1046,7 @@ async def alert_funding_cap(res: Resources, db: AsyncSession, tid: uuid.UUID, no
         notify_tg.notify_bg(
             res,
             tid,
-            "payment_review",
+            "supplier",
             [
                 notify_tg.T("proc.cap_80", spent=f"{spent:.2f}", cap=f"{cap:.2f}"),
                 notify_tg.T("proc.cap_hint"),
@@ -1030,7 +1059,7 @@ async def alert_funding_cap(res: Resources, db: AsyncSession, tid: uuid.UUID, no
         notify_tg.notify_bg(
             res,
             tid,
-            "payment_review",
+            "supplier",
             [notify_tg.T("proc.cap_reached", cap=f"{cap:.2f}"), notify_tg.T("proc.cap_hint")],
             link=link,
             once=(f"funding_cap_hit:{now:%Y%m%d}", 86400),

@@ -37,6 +37,8 @@ const form = reactive({
   wallet_alert_usd: '',
   zzshu_card_margin_pct: '',
   zzshu_points_alert: '',
+  price_tolerance_pct: '',
+  price_tolerance_usd: '',
   daily_cap_usd: '',
   per_topup_max_usd: '',
   bins: '',
@@ -60,6 +62,8 @@ function fill(v: FundingView) {
     wallet_alert_usd: v.settings.wallet_alert_usd,
     zzshu_card_margin_pct: v.settings.zzshu_card_margin_pct,
     zzshu_points_alert: String(v.settings.zzshu_points_alert ?? 3),
+    price_tolerance_pct: v.settings.price_tolerance_pct ?? '5',
+    price_tolerance_usd: v.settings.price_tolerance_usd ?? '1',
     daily_cap_usd: v.settings.daily_cap_usd,
     per_topup_max_usd: v.settings.per_topup_max_usd,
     bins: v.settings.bin_priority.join(' '),
@@ -112,6 +116,8 @@ function validate(): boolean {
     errors.zzshu_card_margin_pct = t('funding.err.zzshuMargin')
   if (!/^\d{1,4}$/.test(form.zzshu_points_alert.trim()) || Number(form.zzshu_points_alert) > 1000)
     errors.zzshu_points_alert = t('funding.err.zzshuPoints')
+  for (const k of ['price_tolerance_pct', 'price_tolerance_usd'] as const)
+    if (!/^\d{1,2}(\.\d{1,2})?$/.test(form[k].trim()) || Number(form[k]) > 50) errors[k] = t('funding.err.tolerance')
   if (bins.value.length > 20 || bins.value.some((b) => !BIN_RE.test(b))) errors.bins = t('funding.err.bins')
   const options = view.value?.issuer_options ?? []
   if (
@@ -141,6 +147,8 @@ const changed = computed(() => {
     Number(s.wallet_alert_usd) !== Number(form.wallet_alert_usd) ||
     Number(s.zzshu_card_margin_pct) !== Number(form.zzshu_card_margin_pct) ||
     Number(s.zzshu_points_alert ?? 3) !== Number(form.zzshu_points_alert) ||
+    Number(s.price_tolerance_pct ?? 5) !== Number(form.price_tolerance_pct) ||
+    Number(s.price_tolerance_usd ?? 1) !== Number(form.price_tolerance_usd) ||
     Number(s.daily_cap_usd) !== Number(form.daily_cap_usd) ||
     Number(s.per_topup_max_usd) !== Number(form.per_topup_max_usd) ||
     s.bin_priority.join(' ') !== bins.value.join(' ') ||
@@ -167,6 +175,8 @@ async function save() {
         wallet_alert_usd: form.wallet_alert_usd.trim(),
         zzshu_card_margin_pct: form.zzshu_card_margin_pct.trim(),
         zzshu_points_alert: Number(form.zzshu_points_alert),
+        price_tolerance_pct: form.price_tolerance_pct.trim(),
+        price_tolerance_usd: form.price_tolerance_usd.trim(),
         daily_cap_usd: form.daily_cap_usd.trim(),
         per_topup_max_usd: form.per_topup_max_usd.trim(),
         bin_priority: bins.value,
@@ -224,6 +234,14 @@ const when = (iso: string | null) => (iso ? iso.replace('T', ' ').slice(0, 16) +
         <el-form-item :label="t('funding.cancelRenewal')">
           <el-switch v-model="form.cancel_renewal_before_upgrade" :aria-label="t('funding.cancelRenewal')" />
           <div class="muted small">{{ t('funding.cancelRenewalHint') }}</div>
+        </el-form-item>
+        <el-form-item :label="t('funding.tolerance')" :error="errors.price_tolerance_pct || errors.price_tolerance_usd">
+          <div class="pair">
+            <el-input v-model="form.price_tolerance_pct" inputmode="decimal" class="alert-input" :aria-label="t('funding.tolerancePct')"><template #suffix>%</template></el-input>
+            <span class="muted">{{ t('funding.toleranceOr') }}</span>
+            <el-input v-model="form.price_tolerance_usd" inputmode="decimal" class="alert-input" :aria-label="t('funding.toleranceUsd')"><template #suffix>USD</template></el-input>
+          </div>
+          <div class="muted small">{{ t('funding.toleranceHint') }}</div>
         </el-form-item>
         <el-form-item :label="t('funding.alert')" :error="errors.wallet_alert_usd">
           <el-input v-model="form.wallet_alert_usd" inputmode="decimal" class="alert-input"><template #suffix>USD</template></el-input>
@@ -304,6 +322,7 @@ const when = (iso: string | null) => (iso ? iso.replace('T', ' ').slice(0, 16) +
 
 <style scoped>
 .funding { margin-bottom: 28px; }
+.pair { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; width: 100%; }
 .head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .h { margin: 0; font-size: 18px; }
 .h3 { margin: 20px 0 8px; font-size: 15px; }

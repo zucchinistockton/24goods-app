@@ -60,8 +60,6 @@ class ProcurementSettings:
     # an upstream_direct order still pending at the supplier after this long goes to needs_manual
     # (``pending_too_long``): a subscription takes minutes, an order that never moves needs staff
     direct_pending_max_s: float = 7200.0
-    # a preflight quote may exceed the offer's cost by this fraction before the order is refused
-    direct_quote_tolerance: float = 0.10
     # consecutive declined / failed_precharge orders on ONE source before it is switched off
     direct_decline_limit: int = 3
     # orders at the vendor at the same time on ONE funding card

@@ -54,6 +54,10 @@ LIMITS: dict[str, tuple[Decimal, Decimal, Decimal]] = {
     "wallet_alert_usd": (Decimal(60), Decimal(0), Decimal(100000)),
     # ADR-054: a zzshu order's dedicated card is loaded with the plan cost x (1 + this / 100)
     "zzshu_card_margin_pct": (Decimal(20), Decimal(0), Decimal(100)),
+    # ADR-097 (owner 2027-01-02): a supplier may ask this much more than the source's cost before
+    # the order goes to the next one. The larger of the two counts
+    "price_tolerance_pct": (Decimal(5), Decimal(0), Decimal(50)),
+    "price_tolerance_usd": (Decimal(1), Decimal(0), Decimal(50)),
 }
 # switch -> default (ADR-049: the two card switches act only under ``auto_recharge``)
 BOOLS: dict[str, bool] = {
@@ -72,6 +76,15 @@ BOOLS: dict[str, bool] = {
 
 # owner 2026-11-25: staff get a Telegram alert when card.zzshu.pro points drop to this (0 = off)
 POINTS_ALERT = (3, 0, 1000)
+
+
+def price_tolerance(st: Mapping[str, Any], cost: Decimal | None) -> Decimal:
+    """The price limit of a source as a share of its cost: ``price_tolerance_pct``, or the fixed
+    ``price_tolerance_usd`` where that is more (small plans)."""
+    share = Decimal(str(st["price_tolerance_pct"])) / 100
+    if cost is None or cost <= 0:
+        return share
+    return max(share, Decimal(str(st["price_tolerance_usd"])) / cost)
 
 
 def defaults() -> dict[str, Any]:

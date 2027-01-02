@@ -229,6 +229,7 @@ export default {
       direct_verify: "ZovoCard 直充订单等待 Stripe 验证（紧急，180 秒内）",
       gateway_down: "支付网关拒绝或无法连接，或已无可用网关（限频提醒）",
       large_payment: "单笔付款超过该网关 30 天内最大额（保证金可能上调）",
+      supplier: "供应商：启用备用、余额偏低、连续失败及恢复",
     },
     test: "发送测试消息",
     testOk: "测试消息已发送",

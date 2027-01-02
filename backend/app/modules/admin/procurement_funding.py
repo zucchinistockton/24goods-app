@@ -116,6 +116,8 @@ class FundingIn(BaseModel):
     daily_cap_usd: Decimal | None = Field(default=None, ge=0, le=10000)
     zzshu_card_margin_pct: Decimal | None = Field(default=None, ge=0, le=100)
     zzshu_points_alert: int | None = Field(default=None, ge=0, le=1000)
+    price_tolerance_pct: Decimal | None = Field(default=None, ge=0, le=50)
+    price_tolerance_usd: Decimal | None = Field(default=None, ge=0, le=50)
     per_topup_max_usd: Decimal | None = Field(default=None, ge=0, le=5000)
     bin_priority: list[str] | None = Field(default=None, max_length=fs.MAX_BINS)
     zzshu_card_issuers: list[str] | None = Field(default=None, max_length=fs.MAX_ISSUERS)

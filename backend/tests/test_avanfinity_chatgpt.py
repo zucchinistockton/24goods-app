@@ -48,6 +48,8 @@ class FakeGpt:
         self.plan_on = True
         self.session_error: str | None = None
         self.down = False  # every preflight answers 503
+        self.buffer: str | None = "3"  # what the quote says a card needs on top of the price
+        self.loads: set[tuple[str, bool]] | None = None  # accepted (initAmount, reuseExisting)
         self.lose_order = 0  # answers lost AFTER the order exists
         self.order_error: list[tuple[int, str]] = []
         self.card_rows = [
@@ -121,13 +123,17 @@ class FakeGpt:
             return ok({
                 "preflightToken": f"token-{len(self.calls)}", "currentPlan": self.current,
                 "subscription": self.subscription, "route": "primary",
-                "fundingBufferUsd": "3", "quoteEstimatesUsd": self.price,
+                "fundingBufferUsd": self.buffer, "quoteEstimatesUsd": self.price,
             })  # fmt: skip
         if path == "/gpt-direct/orders" and post:
             assert req.headers["Idempotency-Key"] == body["clientRequestId"]
             if self.order_error:
                 return err(*self.order_error.pop(0))
-            key = body["clientRequestId"]
+            key, ask = body["clientRequestId"], body["autoCard"]
+            if self.loads is not None and (
+                (ask["initAmount"], ask["reuseExisting"]) not in self.loads
+            ):
+                return err(409, "AUTO_CARD_AMOUNT_CHANGED")
             if key not in self.by_key:
                 self.bodies.append(body)
                 oid = self.by_key[key] = str(uuid.uuid4())
@@ -276,9 +282,48 @@ async def test_a_quote_that_ran_out_is_asked_for_once_more():
     fake.order_error = [(409, "QUOTE_CHANGED")]
     res = await fake.supplier().submit(_spec())
     assert res.upstream_ref and fake.bodies[0]["clientRequestId"].endswith(":2")
-    fake.order_error = [(409, "QUOTE_CHANGED")] * 2
+    fake.order_error = [(409, "QUOTE_CHANGED")] * 4
     res = await fake.supplier().submit(_spec(idempotency_key="pj:" + "b" * 32 + ":submit"))
     assert res.outcome is Outcome.FATAL and len(fake.orders) == 1
+
+
+@pytest.mark.parametrize(
+    ("buffer", "accepts", "keys"),
+    [
+        (None, ("16.29", True), ""),  # no amount named: 1 USD, as on the supplier's own pages
+        ("3", ("18.29", True), ""),
+        ("3", ("16.29", True), ":2"),  # the named amount is refused: the other known one
+        (None, ("18.29", True), ":2"),
+        ("2", ("19.00", True), None),  # nothing we may ask for is accepted
+        ("3", ("18.29", False), ":3"),  # only a card of its own
+    ],
+)
+async def test_a_refused_card_amount_is_asked_again_in_another_way(buffer, accepts, keys):
+    """ADR-097: 2027-01-02 the supplier refused the documented load; nothing was ordered."""
+    fake = FakeGpt()
+    fake.buffer, fake.loads = buffer, {accepts}
+    job = _spec(avoid_cards=(str(TELEGRAM_CARD),))
+    res = await fake.supplier().submit(job)
+    if keys is None:
+        assert res.outcome is Outcome.FATAL and res.error_code == "AUTO_CARD_AMOUNT_CHANGED"
+        assert not fake.orders and fake.calls.count("POST /gpt-direct/orders") == 3
+        assert res.detail == "price_15.29_load_17.29"  # staff read both figures
+        return
+    assert res.upstream_ref and len(fake.orders) == 1
+    (body,) = fake.bodies
+    assert body["clientRequestId"] == job.idempotency_key + keys
+    # an own new card: the supplier wants no excluded cards with it
+    assert body["autoCard"]["excludedCardIds"] == ([TELEGRAM_CARD] if accepts[1] else [])
+    again = await fake.supplier().submit(replace(job, prior_send=True))
+    assert again.upstream_ref == res.upstream_ref and len(fake.orders) == 1
+
+
+def test_the_log_keeps_the_explanation_without_personal_data():
+    from app.suppliers.avanfinity.client import _said
+
+    said = _said("Card 4242424242424242 of a@b.example\nwas refused: token " + "x" * 40)
+    assert said == "Card <x> of <mail> was refused: token <x>" and _said(None) == ""
+    assert len(_said("no " * 300)) <= 200
 
 
 @pytest.mark.parametrize(
@@ -404,6 +449,55 @@ async def test_three_failures_make_avanfinity_the_first(env, dup):  # noqa: F811
     assert vendor.direct_executions == 3 and len(fake.orders) == 4
     zsid = await env.scalar("SELECT id FROM suppliers WHERE code = 'zovocard'")
     assert await routing.behind(env.res.redis, zsid, "gpt")
+    assert 5 * 3600 < await env.res.redis.ttl(routing.pause_key(zsid, "gpt")) <= 6 * 3600
+    ((_sev, moved, *_),) = await _audit(env, "procurement.direct_cooldown")
+    assert moved["failures"] == 3 and moved["cooldown_s"] == 6 * 3600
+    # the pause is over: one finished order puts it back, and staff are told once
+    await env.res.redis.delete(routing.pause_key(zsid, "gpt"))
+    vendor.direct_end = "completed"
+    for n in (1, 1):
+        buyer, order = await dup.paid_direct(gpt_session(new_marker()))
+        await _drive(env, dup, order, buyer, rounds=14)
+        assert len(await _audit(env, "procurement.supplier_recovered")) == n
+    assert len(fake.orders) == 4 and vendor.direct_executions == 5
+
+
+async def test_the_pause_grows_to_a_day_at_most(env):
+    sid = uuid.uuid4()
+    got = []
+    for _ in range(7):
+        got.append(await routing.failed(env.res.redis, sid, "gpt"))
+        await env.res.redis.delete(routing.pause_key(sid, "gpt"))  # the pause is over
+    hours = [round(g[1] / 3600) if g else None for g in got]
+    assert hours == [None, None, 6, 12, 24, 24, 24]
+    assert await routing.worked(env.res.redis, sid, "gpt") is True
+    assert await routing.worked(env.res.redis, sid, "gpt") is False
+
+
+async def test_a_card_with_a_blocked_checkout_is_not_used_again(env, dup):  # noqa: F811
+    """ADR-097: the vendor refused the payment page for card 4243; the next order takes another."""
+    from app.devtools.mock_zzshu import MockZzshu
+    from tests.test_procurement_card_modes import _two_cards
+    from tests.test_procurement_direct import _zovo
+
+    vendor = _two_cards()
+    vendor.direct_end, vendor.direct_fee_status = "failed_precharge", "released"
+    vendor.direct_events = [
+        {"id": "e1", "category": "failed", "public_code": "checkout_blocked", "public_message": "x"}
+    ]
+    await _both(env, dup, _vendor(), MockZzshu(), zovo=False)
+    auto = {"product": "gpt", "plan": "plus", "card_mode": "auto_existing"}
+    sid, _ = await _zovo(dup, vendor, auto, code="zovocard_b", priority=5)
+    buyer, order = await dup.paid_direct(gpt_session(new_marker()))
+    await _drive(env, dup, order, buyer, rounds=18)
+    first = vendor.direct_cards_sent[-1]
+    assert await routing.blocked_cards(env.res.redis, sid, "gpt") == {str(first)}
+    (row,) = await _audit(env, "procurement.precharge_failover")
+    assert row[1]["problem"] == "checkout_blocked" and row[1]["to"] == "zzshu"
+    vendor.direct_end, vendor.direct_events = "completed", []
+    buyer, order = await dup.paid_direct(gpt_session(new_marker()))
+    await _drive(env, dup, order, buyer, rounds=14)
+    assert vendor.direct_cards_sent[-1] != first
 
 
 async def test_a_sign_in_both_suppliers_refuse_is_asked_for_again(env, dup):  # noqa: F811

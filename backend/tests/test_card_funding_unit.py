@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from decimal import Decimal
 
 import pytest
@@ -267,8 +268,11 @@ def test_a_product_with_its_own_bins_ranks_them_before_everything_else():
     ]
     gemini = [p.card.id for p in fd.plan_cards(cards, D("20"), "gemini", pol, D(100))]
     assert gemini == [3, 4, 2, 1]  # 545020 before 558325; within a range, the usual order
-    # other products keep the usual order: money first, then the card that paid last
-    assert [p.card.id for p in fd.plan_cards(cards, D("20"), "gpt", pol, D(100))][:2] == [1, 4]
+    # another product never pays with them, however much money they hold (ADR-097)
+    assert [p.card.id for p in fd.plan_cards(cards, D("20"), "gpt", pol, D(100))] == [1]
+    both = replace(pol, bin_priority=("537872", "558325"))  # listed for everything: allowed
+    gpt = [p.card.id for p in fd.plan_cards(cards, D("20"), "gpt", both, D(100))]
+    assert gpt == [1, 4, 2]
 
 
 def test_a_product_bin_order_is_a_preference_not_a_filter():
@@ -291,6 +295,18 @@ def test_a_new_card_for_a_product_follows_its_own_bins_first():
     assert gem is not None and gem.product_code == "HK558325"  # dearer, but the one that works
     gpt = fd.pick_open_product(products, D("20"), "gpt", pol, D(100))
     assert gpt is not None and gpt.product_code == "XL537872"
+    assert fd.pick_open_product(products[1:], D("20"), "gpt", pol, D(100)) is None  # never HK
+
+
+def test_the_price_limit_is_the_larger_of_the_two():
+    st = fs.defaults()
+    assert (st["price_tolerance_pct"], st["price_tolerance_usd"]) == ("5", "1")
+    assert fs.price_tolerance(st, D(100)) == D("0.05")
+    assert fs.price_tolerance(st, D(10)) == D("0.1")  # 1 USD on a small plan
+    assert fs.price_tolerance(st, None) == D("0.05")
+    none = fs.normalize({"price_tolerance_pct": "0", "price_tolerance_usd": "0"})
+    assert fs.price_tolerance(none, D(20)) == 0
+    assert fs.normalize({"price_tolerance_pct": "900"})["price_tolerance_pct"] == "5"
 
 
 def test_product_bins_setting_defaults_validates_and_survives_corruption():

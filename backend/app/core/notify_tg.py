@@ -42,6 +42,7 @@ EVENTS = (
     "direct_verify",
     "gateway_down",
     "large_payment",
+    "supplier",
 )
 API = "https://api.telegram.org/bot{token}/sendMessage"
 TIMEOUT_S = 5.0
@@ -56,6 +57,7 @@ LABELS = {
     "direct_verify": "Stripe verification needed",
     "gateway_down": "Payment gateway problem",
     "large_payment": "Large payment",
+    "supplier": "Supplier needs attention",
 }
 DEFAULT_LANG = "en"
 # every staff-facing sentence, per language; ``en`` is the source and must hold every key
@@ -76,6 +78,9 @@ TEXTS: dict[str, dict[str, str]] = {
         "label.checkout_stuck": "A buyer is stuck at the account check",
         "label.checkout_broken": "A product cannot be ordered",
         "label.security": "Security",
+        "label.supplier_switch": "Backup supplier used",
+        "label.supplier_balance": "Top up a supplier",
+        "label.supplier_recovered": "Supplier works again",
         "label.test": "Test",
         "test.body": "Test message from your store settings.",
         "order.no": "Order {no}",
@@ -108,9 +113,32 @@ TEXTS: dict[str, dict[str, str]] = {
         "orders (check the funding card); re-enable it in the console when fixed",
         "proc.cost_over": "Direct job ...{offer}: a completed order cost MORE than its budget; "
         "check the supplier's price and the offer's cost estimate",
-        "proc.cooldown": "A supplier failed three ChatGPT or Google orders in a row (nothing "
-        "was charged): new orders go to the other suppliers first for a day or more. See the "
-        "latest supplier orders for the reason",
+        "proc.switched": "{frm} did not deliver. {to} has the order now, nothing was charged",
+        "proc.switch_why": "Reason: {reason} ({code})",
+        "proc.last_supplier": "Last supplier asked: {supplier}",
+        "proc.switch_todo": "What to do: {todo}",
+        "proc.sms_backup": "{frm} sold no number for country {country}. {to} did",
+        "proc.issuer_backup": "{frm} opened no card for a ZZSHU order. {to} did",
+        "proc.cooldown": "{supplier} failed {n} {product} orders in a row (nothing was charged). "
+        "For {hours} h new orders go to the other suppliers first, then it is tried again",
+        "proc.recovered": "{supplier} finished a {product} order and is back in its normal place",
+        "why.balance": "its balance is too low",
+        "why.price": "its price is above your limit",
+        "why.amount": "the price or the card amount changed during the order",
+        "why.checkout": "the payment page was blocked before the bank was asked",
+        "why.sign_in": "it did not accept the buyer's sign-in",
+        "why.silent": "it did not answer",
+        "why.stock": "it does not offer this right now",
+        "why.card": "no card could pay",
+        "why.paused": "it is paused after earlier failures",
+        "why.other": "it refused the order",
+        "todo.balance": "top up {supplier}",
+        "todo.price": "check its price. The limit is under Suppliers, card funding",
+        "todo.checkout": "nothing now. The shop does not use this card for this product again",
+        "todo.silent": "check its website. If it is down, the backups keep selling",
+        "todo.card": "check the cards and the daily limit under Suppliers, card funding",
+        "todo.other": "if this message comes again, pass it on to your developer",
+        "proc.wallet_short": "Not enough for: {plans}",
         "proc.zzshu_card": "zzshu job ...{offer}: its dedicated card was not swept back to the "
         "wallet (card id in the job timeline); look at it by hand",
         "proc.supplier_paused": "Supplier {code} ({env}) is paused for new orders",
@@ -209,6 +237,10 @@ TEXTS: dict[str, dict[str, str]] = {
         "label.direct_verify": "需要 Stripe 验证",
         "label.gateway_down": "支付网关异常",
         "label.large_payment": "大额付款",
+        "label.supplier": "供应商需要处理",
+        "label.supplier_switch": "已切换到备用供应商",
+        "label.supplier_balance": "请给供应商充值",
+        "label.supplier_recovered": "供应商已恢复",
         "label.urgent_direct_verify": "紧急：需要完成 Stripe 验证",
         "label.urgent_no_gateway": "紧急：没有可用的支付网关",
         "label.urgent_disk_low": "紧急：服务器磁盘即将写满",
@@ -250,8 +282,32 @@ TEXTS: dict[str, dict[str, str]] = {
         "直充下单已暂停，请检查采购进程",
         "proc.offer_off": "直充货源 ...{offer} 因连续拒付被关闭，请检查付款卡后重新启用",
         "proc.cost_over": "直充任务 ...{offer}：已完成订单成本超出预算，请核对供应商价格与成本估算",
-        "proc.cooldown": "某供应商连续三笔 ChatGPT 或 Google 订单失败（均未扣款）：至少一天内"
-        "新订单优先走其他供应商，原因见最近的供应商订单",
+        "proc.switched": "{frm} 未能发货，订单已转给 {to}，未扣款",
+        "proc.switch_why": "原因：{reason}（{code}）",
+        "proc.last_supplier": "最后尝试的供应商：{supplier}",
+        "proc.switch_todo": "建议：{todo}",
+        "proc.sms_backup": "{frm} 没有提供国家 {country} 的号码，已改由 {to} 提供",
+        "proc.issuer_backup": "{frm} 未能为 ZZSHU 订单开卡，已改由 {to} 开卡",
+        "proc.cooldown": "{supplier} 连续 {n} 笔 {product} 订单失败（均未扣款）。"
+        "{hours} 小时内新订单优先走其他供应商，之后会自动重试",
+        "proc.recovered": "{supplier} 已成功完成一笔 {product} 订单，恢复正常优先级",
+        "why.balance": "余额不足",
+        "why.price": "价格超出您设置的上限",
+        "why.amount": "下单过程中价格或开卡金额发生变化",
+        "why.checkout": "付款页面被拦截，未到发卡行",
+        "why.sign_in": "不接受买家的登录信息",
+        "why.silent": "没有响应",
+        "why.stock": "目前不提供该商品",
+        "why.card": "没有可用于付款的卡",
+        "why.paused": "因之前多次失败已暂停",
+        "why.other": "拒绝了该订单",
+        "todo.balance": "请给 {supplier} 充值",
+        "todo.price": "请核对其价格；上限在「供应商 → 卡片资金」中设置",
+        "todo.checkout": "暂时无需处理，店铺不会再用这张卡购买该商品",
+        "todo.silent": "请查看其网站；如果已停机，备用供应商会继续发货",
+        "todo.card": "请在「供应商 → 卡片资金」中检查卡片和每日额度",
+        "todo.other": "如果再次收到此消息，请转给开发人员",
+        "proc.wallet_short": "余额不够购买：{plans}",
         "proc.zzshu_card": "zzshu 任务 ...{offer}：专用卡余额未退回钱包（卡号见任务时间线），"
         "请人工处理",
         "proc.supplier_paused": "供应商 {code}（{env}）已暂停接收新订单",
@@ -336,7 +392,8 @@ TEXTS: dict[str, dict[str, str]] = {
 
 @dataclass(frozen=True)
 class T:
-    """A catalog sentence with its values; rendered in the tenant's language when sent."""
+    """A catalog sentence with its values; rendered in the tenant's language when sent. A value may
+    be a catalog sentence itself."""
 
     key: str
     params: dict[str, Any] = field(default_factory=dict)
@@ -360,7 +417,9 @@ def tr(lang: str, key: str, **params: Any) -> str:
 
 
 def render(lang: str, line: Line) -> str:
-    return tr(lang, line.key, **line.params) if isinstance(line, T) else line
+    if not isinstance(line, T):
+        return line
+    return tr(lang, line.key, **{k: render(lang, v) for k, v in line.params.items()})
 
 
 def language(cfg: dict[str, Any]) -> str:

@@ -437,11 +437,13 @@ async def next_number(ctx: ProcurementContext, tenant_id: uuid.UUID, order_id: u
             }
             pairs = [(ref.id, r["country"]) for ref in refs for r in params["routes"]]
             cooled = await _cooled(ctx, sess.product_id, pairs)
-            plan = _plan(params, refs, tried, cooled, await _down(ctx, [r.id for r in refs]))
+            down = await _down(ctx, [r.id for r in refs])
+            plan = _plan(params, refs, tried, cooled, down)
             bought: Activation | None = None
             route: dict | None = None
             seller: SupplierRef | None = None
             last_error = "no_route"
+            main_error: str | None = None  # why the main supplier did not sell this number
             started = time.monotonic()
             for ref, r in plan:
                 if ref.id in silent:
@@ -465,6 +467,8 @@ async def next_number(ctx: ProcurementContext, tenant_id: uuid.UUID, order_id: u
                     if exc.error_code == "NO_ROUTE":  # it does not sell this country at all
                         continue
                     last_error = exc.reason
+                    if ref.id == refs[0].id:
+                        main_error = exc.reason
                     await audit(
                         db,
                         tenant_id=tenant_id,
@@ -539,6 +543,27 @@ async def next_number(ctx: ProcurementContext, tenant_id: uuid.UUID, order_id: u
                     "cost": str(att.cost),
                 },
             )
+            main = refs[0]
+            if seller.id != main.id:
+                if main_error is None and (
+                    main.id in silent or main.id in down or (main.id, route["country"]) in cooled
+                ):
+                    main_error = "paused_after_failures"
+                if main_error is not None:  # (None: it does not sell this country at all)
+                    await audit(
+                        db,
+                        tenant_id=tenant_id,
+                        action="sms.backup_used",
+                        target=f"order:{order_id}",
+                        detail={
+                            "order_id": str(order_id),
+                            "from": main.code,
+                            "to": seller.code,
+                            "country": att.country,
+                            "code": clean_detail(main_error),
+                        },
+                        severity="warning",
+                    )
             await db.commit()
             changed_product = sess.product_id
             out = view(sess, att, now)

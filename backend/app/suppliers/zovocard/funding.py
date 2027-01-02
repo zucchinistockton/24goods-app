@@ -186,6 +186,20 @@ def _bin_rank(bin6: str, priority: Sequence[str]) -> int:
     return len(priority)
 
 
+def _in(bin6: str, ranges: Sequence[str]) -> bool:
+    return _bin_rank(bin6, ranges) < len(ranges)
+
+
+def other_products(bin6: str, product: str, pol: FundingPolicy) -> bool:
+    """A card range that is listed for another product only (the HK ranges for Google): its cards
+    never pay ``product``. Found 2027-01-02: two cards opened for Google orders still held money,
+    so they were preferred for ChatGPT, whose checkout blocks them (5 of 5 orders in three days),
+    and no card of the right range was opened."""
+    others = [b for key, bins in pol.product_bins.items() if key != product for b in bins]
+    mine = (*pol.product_bins.get(product, ()), *pol.bin_priority)
+    return _in(bin6, others) and not _in(bin6, mine)
+
+
 def plan_cards(
     cards: Iterable[FundCard],
     need: Decimal,
@@ -203,6 +217,8 @@ def plan_cards(
     plans: list[CardPlan] = []
     for c in cards:
         if c.status != "ACTIVE" or blocked_for(product, c.restricted):
+            continue
+        if other_products(c.bin6, product, pol):
             continue
         short = need - c.available
         if short <= 0:
@@ -280,6 +296,8 @@ def pick_open_product(
         if init + fee > pol.allowance or init * (1 + rate) + fee > wallet:
             continue
         bin6 = re.sub(r"\D", "", str(getattr(p, "bin", "") or ""))[:6]
+        if other_products(bin6, product, pol):
+            continue
         plan = OpenPlan(code, init, fee)
         own = pol.product_bins.get(product, ())
         key = (

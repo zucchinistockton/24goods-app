@@ -281,20 +281,20 @@ async def test_three_failures_in_a_row_move_a_source_behind_the_others(env, dup)
         await _wait(env, dup, order, buyer)
     assert vendor.direct_executions == 3 and zz.creates == 3
     (cool,) = await _audit(env, "procurement.direct_cooldown")
-    assert cool[0] == "critical" and cool[1]["failures"] == 3 and cool[1]["cooldown_s"] == 86400
+    assert cool[0] == "critical" and cool[1]["failures"] == 3 and cool[1]["cooldown_s"] == 6 * 3600
     assert cool[1]["product"] == "gpt"
-    assert 86000 < (await _paused(env))["zovocard"] <= 86400
+    assert 21000 < (await _paused(env))["zovocard"] <= 6 * 3600
     # the 4th order goes to zzshu FIRST: ZovoCard is not asked at all
     buyer, order = await _order(dup)
     await _wait(env, dup, order, buyer)
     assert vendor.direct_executions == 3 and zz.creates == 4
     assert len(await _audit(env, "procurement.direct_cooldown")) == 1
-    # the pause is over (the key expires): one more failure pauses it again, for two days
+    # the pause is over (the key expires): one more failure pauses it again, for 12 hours
     sid = await env.scalar("SELECT id FROM suppliers WHERE code = 'zovocard'")
     await env.res.redis.delete(routing.pause_key(sid, "gpt"))
     buyer, order = await _order(dup)
     await _wait(env, dup, order, buyer)
-    assert vendor.direct_executions == 4 and 172000 < (await _paused(env))["zovocard"] <= 172800
+    assert vendor.direct_executions == 4 and 42000 < (await _paused(env))["zovocard"] <= 43200
     # a finished order clears the count
     await env.res.redis.delete(routing.pause_key(sid, "gpt"))
     _zovo_failing(vendor, "completed", "settled")
@@ -321,13 +321,13 @@ async def test_failures_of_another_product_do_not_count(env):
     for _ in range(2):
         assert await routing.failed(redis, sid, "gemini") is None
     assert await routing.failed(redis, sid, "gpt") is None
-    assert await routing.failed(redis, sid, "gemini") == (3, 86400)
+    assert await routing.failed(redis, sid, "gemini") == (3, 6 * 3600)
     assert await routing.behind(redis, sid, "gemini") and not await routing.behind(
         redis, sid, "gpt"
     )
-    for n in range(4, 20):  # a day longer each time, a week at most
+    for n in range(4, 20):  # 12 hours, then a day at most
         await redis.delete(routing.pause_key(sid, "gemini"))
-        assert await routing.failed(redis, sid, "gemini") == (n, 86400 * min(n - 2, 7))
+        assert await routing.failed(redis, sid, "gemini") == (n, 43200 if n == 4 else 86400)
     await routing.worked(redis, sid, "gemini")
     assert not await routing.behind(redis, sid, "gemini")
 

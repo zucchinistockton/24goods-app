@@ -503,6 +503,11 @@ def last_problem(doc: Mapping[str, Any] | None) -> str | None:
     return vendor_problem(*_last_failure(doc or {}))
 
 
+def last_failure_code(doc: Mapping[str, Any] | None) -> str | None:
+    """The vendor's own code of that failure, for staff."""
+    return clean_code(_last_failure(doc or {})[0])
+
+
 def attempts(doc: Mapping[str, Any] | None) -> list[dict[str, Any]]:
     """The attempts of this job that are over: ``{ref, card, avoid, by}``, oldest first."""
     rows = (doc or {}).get("attempts")

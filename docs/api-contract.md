@@ -408,7 +408,7 @@ Errors as always `{error:{code,message}}`. New codes: `feature_disabled` (403), 
 - `PUT /admin/site/secrets` `{name, value|null}` -> `{secrets}`; write-only.
 - `POST /admin/site/email/test` `{to, template?: verify_code|password_reset|order_paid|order_delivered, locale?}` -> `{ok, error?}` (`error` in connect_failed|auth_failed|rejected|send_failed).
 - Secret name `telegram_bot_token` is accepted by `PUT /admin/site/secrets` (write-only, `last4` only).
-- Settings section `notifications` (GET/PUT `/admin/site`, admin only; not in the public site): `telegram_enabled` (bool), `telegram_chat_ids` (<=10 integer strings, 422 otherwise), `event_order_paid|event_chat_message|event_after_sales|event_payment_review|event_reseller_application|event_low_stock` (bool, default true).
+- Settings section `notifications` (GET/PUT `/admin/site`, admin only; not in the public site): `telegram_enabled` (bool), `telegram_chat_ids` (<=10 integer strings, 422 otherwise), `event_order_paid|event_chat_message|event_after_sales|event_payment_review|event_reseller_application|event_low_stock|event_supplier` (bool, default true).
 - `POST /admin/site/telegram/test` (admin only, 5 per 10 min, audited) -> `{ok, error?}` (`error` in no_token|no_chat|send_failed). Ignores the enable/event toggles.
 - Telegram messages are sent off the request path, never raise, and carry order no, title, amount, admin link only (buyer email masked, no card secrets). Throttles: chat 5 min per conversation, low stock (<3) 1 h per product, order/payment/after-sales/reseller events once per entity.
 - Email templates: `email_templates.<kind> = {subject_i18n:{en,zh-CN}, body_i18n:{en,zh-CN}}`; `PUT` partial; an empty string resets that locale to the built-in default. Placeholders `{site_name} {code} {minutes} {order_no} {order_url} {title} {amount}`; unknown ones stay literal. Bodies are plain text/markdown (HTML part sanitized).
@@ -716,7 +716,7 @@ Internal (procurement only, token): `POST /internal/redeem/cdk-status {tenant_id
 ### ZZSHU account (ADR-096)
 
 `GET /api/v1/admin/procurement/zzshu?page=1` (platform staff) -> `{points, used, max_uses, key, total, page, page_size, orders: [{no, plan, status, points, card, at, message}], last_cost, last_cost_at}`.
-`key` is masked, `card` are four digits, `at` is the supplier's own time (Beijing); no e-mail address. 404 without a zzshu supplier, 503 `supplier_unavailable`.
+`key` is masked, `card` are four digits, `at` is the supplier's own time stamp (UTC, seen live 2027-01-02); no e-mail address. 404 without a zzshu supplier, 503 `supplier_unavailable`.
 
 `POST /api/v1/admin/procurement/zzshu/recharge {code}` (platform admin, session only, confirmed; 10 per hour) -> `{added, points}`. 409 `recharge_refused` (wrong, used up or busy: nothing moved),
 409 `recharge_unclear` (no answer: compare the points first). Audit `procurement.zzshu_recharge` with the last four characters of the card key.
@@ -763,7 +763,8 @@ paid order that no card / money / price / cap can serve goes to `needs_manual` a
 ### ADR-049 additions (2026-11-21)
 
 `settings` also carries `auto_open_cards` (bool, default true), `sweep_leftover` (bool, default true) and
-`wallet_alert_usd` (0–100000, default "60"); `PUT` accepts them like the other fields. The two switches act only while
+`wallet_alert_usd` (0–100000, default "60"), and `price_tolerance_pct` (0–50, default "5") with
+`price_tolerance_usd` (0–50, default "1"): how much more than a source's cost its supplier may ask, the larger one counts (ADR-097); `PUT` accepts them like the other fields. The two switches act only while
 `auto_recharge` is true. Each `topups[]` row has `kind: recharge|open|sweep` (`open` = opening fee + first load of a
 card opened for a paid order, counted in `today.spent_usd`; `sweep` = money moved from a used-up card back to the
 wallet, not counted).
