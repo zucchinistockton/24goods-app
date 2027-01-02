@@ -203,8 +203,9 @@ async def test_a_documented_refusal_re_keys_only_after_a_verified_no_order_looku
     assert job.idempotency_key == f"pj:{job.id.hex}:c1" != first_key
     assert len(_posts(vendor, ORDERS)) == 1  # one refused POST, no order
     # the lookup by client_request_id ran AFTER the refused POST and BEFORE the re-key
-    calls = [(m, p) for m, p, _h in vendor.requests if p == ORDERS]
-    assert calls[0][0] == "POST" and ("GET", ORDERS) in calls[1:]
+    # (reads before it are the results per card range, ADR-098)
+    calls = [m for m, p, _h in vendor.requests if p == ORDERS]
+    assert "GET" in calls[calls.index("POST") + 1 :]
     await _drive(env, dup, order, buyer)
     keys = _posts(vendor, ORDERS)
     assert len(keys) == 2 and keys[0] == first_key and keys[1] == f"pj:{job.id.hex}:c1"
