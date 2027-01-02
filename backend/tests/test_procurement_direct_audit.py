@@ -1018,7 +1018,7 @@ async def test_a_completed_order_dearer_than_its_budget_is_a_critical_row(env, d
             "WHERE action = 'procurement.cost_over_bound' AND severity = 'critical'",
         )
     )[0]
-    assert row[0] == "30.00" and row[1].startswith("27.5")
+    assert row[0] == "30.00" and row[1].startswith("26.25")  # 25 + the price limit of 5 %
     from app.modules.payments.reconcile import alert_declining_offers
 
     async with env.api_session() as db:
