@@ -15,7 +15,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
-from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
+from decimal import ROUND_FLOOR, Decimal, InvalidOperation
 from typing import Any
 
 from app.suppliers import direct_progress as progress
@@ -47,7 +47,6 @@ from app.suppliers.direct_credential import CredentialError, mask_email, validat
 from app.suppliers.gpt_session import session_facts
 from app.suppliers.zovocard import direct as dr
 from app.suppliers.zovocard import funding as fd
-from app.suppliers.zovocard.cardpool import parse_usage
 from app.suppliers.zovocard.client import ZovoClient
 from app.suppliers.zovocard.webhook import mask_pan, parse_webhook
 
@@ -373,7 +372,6 @@ class ZovoCardSupplier:
         # ADR-054: dedicated cards opened for a zzshu order; never offered as a funding card
         self._dedicated: set[int] = set()
         # ADR-079: kept cards unfrozen for a reuse that failed AND could not be frozen again
-        self._abandoned: set[str] = set()
 
     async def aclose(self) -> None:
         await self.client.aclose()
@@ -1278,40 +1276,27 @@ class ZovoCardSupplier:
         detail = parse_card_detail(resp.data)
         return None if detail is None else (detail.status, detail.available)
 
-    async def finish_dedicated_card(
-        self, card_id: str, *, key: str, hold: bool = True
-    ) -> Decimal | None:
+    async def finish_dedicated_card(self, card_id: str, *, key: str) -> Leftover | None:
         """The order is over (or never reached the vendor): move what is left back to the wallet
         (``POST /cards/refund``, the vendor keeps its minimum) and FREEZE the card
-        (``POST /cards/freeze``). Returns the leftover that went back (USD) or ``None`` when
-        nothing could be confirmed (the card stays; the caller audits it for staff).
+        (``POST /cards/freeze``), confirmed by reading it again. Returns the leftover that went back
+        (USD) or ``None`` when the card is not confirmed frozen (the caller warns staff).
 
-        ADR-079 (owner 2026-12-18): the card is **never deleted** here. The issuer only freezes
-        cards, opening one costs a fee, and a card may pay several orders, so a frozen card is
-        kept and :meth:`reuse_dedicated_card` takes it back into use for the next order. While it
-        is frozen it refuses any charge and a late refund from the vendor still lands on it.
+        ADR-096 (owner 2027-01-02): a card is never deleted and never used for another order. While
+        it is frozen it refuses any charge and a late refund from the vendor still lands on it.
 
-        ``hold=False`` is the one exception, used by nothing automatic: it deletes the card. A
-        card the issuer refuses to FREEZE is deleted whatever the caller asked - a live card with
-        money on it that we cannot stop is worse than losing the opening fee (ADR-066).
-
-        ``key`` names the ORDER being finished (the job id). The vendor replays one idempotency
-        key for ever, and since ADR-079 the same card finishes several orders - often with the
-        same amount on it - so the refund and the freeze are keyed per order: keyed by card alone,
-        a later order's refund would be answered from the vendor's cache and never run."""
+        ``key`` names the ORDER being finished (the job id): a repeat of the same step is answered
+        from the vendor's cache."""
         try:
             resp = await self.client.get(f"/cards/{card_id}")
         except SupplierError as exc:
-            if exc.status == 404:  # not ours / already gone: nothing to move, nothing to freeze
-                self._dedicated.discard(int(card_id))
-                return Decimal(0)
-            return None
+            # 404: not ours / already gone: nothing to move, nothing to freeze
+            return Leftover(0) if exc.status == 404 else None
         detail = parse_card_detail(resp.data)
         if detail is None:
             return None
         if detail.status == "DELETED":
-            self._dedicated.discard(int(card_id))
-            return Decimal(0)
+            return Leftover(0)
         keep = (
             _dec_or_none(resp.data.get("refund_keep_min"))
             if isinstance(resp.data, Mapping)
@@ -1332,186 +1317,37 @@ class ZovoCardSupplier:
                 moved = amt
             except SupplierError as exc:
                 log.warning("dedicated card refund refused reason=%s", exc.reason)
-        if hold and detail.status in ("ACTIVE", "FROZEN"):
-            frozen = detail.status == "FROZEN"
-            if not frozen:
-                try:
-                    await self.client.request(
-                        "POST",
-                        "/cards/freeze",
-                        json_body={"card_id": int(card_id), "freeze": True},
-                        idempotency_key=f"zzfreeze:{card_id}:{key}"[:80],
-                    )
-                    frozen = True
-                except SupplierError as exc:
-                    log.warning("dedicated card freeze refused reason=%s", exc.reason)
-            if frozen:  # kept in ``_dedicated``: never a funding card (and not ACTIVE anyway)
-                self._fund_cards_hit = self._wallet_hit = None
-                # what MOVED now; the vendor's minimum stays on the frozen card and is the start
-                # of its balance when a later order takes the card back into use (ADR-079)
-                kept = Leftover(moved)
-                kept.refunded = moved > 0
-                kept.frozen = True
-                return kept
-        try:
-            await self.client.request(
-                "DELETE", f"/cards/{card_id}", idempotency_key=f"zzdel:{card_id}:{key}"[:80]
-            )
-        except SupplierError as exc:
-            log.warning("dedicated card delete refused reason=%s", exc.reason)
-            return None
-        self._dedicated.discard(int(card_id))
         self._fund_cards_hit = self._wallet_hit = None
-        return detail.available
-
-    async def reuse_dedicated_card(
-        self, card_id: str, need: Decimal, key: str, pol: FundingPolicy, *, tier: str = "light"
-    ) -> DedicatedCard | None:
-        """ADR-079: take a KEPT (frozen) dedicated card back into use instead of opening a new one,
-        because every open costs the issuer's fee. ``None`` = this card cannot be used and the
-        caller tries the next candidate, finally opening a new card. Every check has to pass:
-
-        1. the card is still ours and not ``DELETED`` (``GET /cards/{id}``);
-        2. the product tier we are about to buy still has uses left on it (the vendor's
-           ``usage`` read; a card at its cap waits for the 40-day reset, ``cardreuse``);
-        3. it unfreezes - CONFIRMED by reading the card again, because the vendor answers a
-           replayed idempotency key from its cache and a retry of this order would otherwise go
-           out believing a still-frozen card is live;
-        4. the top-up it needs is inside ``pol`` (the tenant's per-top-up allowance and what is
-           left of the daily cap, the wallet's reserve kept back) and after it the card holds at
-           least ``need``. Reusing a card is cheaper than opening one but it is the same wallet
-           money, so it answers to the same caps (security review of #197).
-
-        A card that was unfrozen and then could not be used is frozen again before returning, so a
-        failed attempt never leaves a live card behind."""
-        if not card_id.isdigit() or len(card_id) > 13:
-            return None  # vmcardio cards (``vm:<id>``) have no freeze: never reused
-        cid = int(card_id)
-        self._dedicated.add(cid)
-        detail = await self._dedicated_detail(card_id)
-        if detail is None or detail.status not in ("ACTIVE", "FROZEN"):
-            return None  # deleted at the vendor, or a status we do not know: leave it alone
-        if not await self._has_uses_left(cid, tier):
-            return None
-        if detail.status == "FROZEN":
+        if detail.status == "ACTIVE":
             try:
                 await self.client.request(
                     "POST",
                     "/cards/freeze",
-                    json_body={"card_id": cid, "freeze": False},
-                    idempotency_key=f"zzthaw:{card_id}:{key}"[:80],
+                    json_body={"card_id": int(card_id), "freeze": True},
+                    idempotency_key=f"zzfreeze:{card_id}:{key}"[:80],
                 )
             except SupplierError as exc:
-                log.warning("dedicated card unfreeze refused reason=%s", exc.reason)
+                log.warning("dedicated card freeze refused reason=%s", exc.reason)
                 return None
-            live = await self._dedicated_detail(card_id)
-            if live is None or live.status != "ACTIVE":
-                # the thaw was refused quietly, or answered from the vendor's cache on a retry of
-                # this order: do not send an order on a card that still refuses charges
-                log.warning("dedicated card still frozen after unfreeze card=%s", cid)
+            state = await self.dedicated_card_state(card_id)
+            if state is None or state[0] == "ACTIVE":
+                log.warning("dedicated card not confirmed frozen card=%s", card_id)
                 return None
-            detail = live
-        loaded = await self._reuse_topup(cid, detail.available, need, key, pol)
-        if loaded is None:
-            await self._refreeze(cid, key)
-            return None
-        self._fund_cards_hit = self._wallet_hit = None
-        last4 = detail.pan[-4:] if detail.pan[-4:].isdigit() else None
-        return DedicatedCard(card_id, last4, need, loaded, reused=True)
+        kept = Leftover(moved)
+        kept.refunded = moved > 0
+        kept.frozen = True
+        return kept
 
-    async def _dedicated_detail(self, card_id: str) -> Any | None:
-        """``GET /cards/{id}`` parsed, or ``None`` (not ours / unreadable / malformed). ADR-079
-        reads a dedicated card around the unfreeze; the funding-card read of an order is
-        :meth:`_card_detail`, which answers with a ``Result`` instead and takes the order's base."""
+    async def never_charged(self, card_id: str) -> bool:
+        """The bank saw no payment on this card that could still cost money. Only for a card that
+        had one single order. Unreadable = not proven."""
+        if not card_id.isdigit():
+            return False
         try:
-            resp = await self.client.get(f"/cards/{card_id}")
+            rows = await self.card_charges(int(card_id))
         except SupplierError:
-            return None
-        return parse_card_detail(resp.data)
-
-    async def _has_uses_left(self, card_id: int, tier: str) -> bool:
-        """The vendor's usage read for the tier this order buys: a readable answer, nothing busy,
-        cooling or locked, and either no cap at all or uses still left. Unreadable = not reused.
-        ``remaining`` -1 means unlimited (``unlimited``), which is uses left, not none."""
-        try:
-            resp = await self.client.get(
-                f"/gpt-direct/cards/{card_id}/usage", params={"product": "gpt"}
-            )
-        except SupplierError as exc:
-            log.info("reuse skipped, usage unreadable card=%s reason=%s", card_id, exc.reason)
             return False
-        usage = parse_usage(resp.data)
-        if (
-            not usage.get("readable")
-            or usage.get("busy")
-            or usage.get("locked")
-            or usage.get("cooling")  # the vendor is resting the card: a charge now is declined
-        ):
-            return False
-        bucket = usage.get(tier if tier in ("light", "pro20") else "light") or {}
-        cap, remaining = bucket.get("cap"), bucket.get("remaining")
-        if bucket.get("unlimited") or not isinstance(cap, int) or cap <= 0:
-            return True  # the tier is uncapped: nothing to use up
-        return isinstance(remaining, int) and remaining > 0
-
-    async def _reuse_topup(
-        self, card_id: int, available: Decimal, need: Decimal, key: str, pol: FundingPolicy
-    ) -> Decimal | None:
-        """Move what the card is missing from the wallet onto it (whole dollars up, the vendor's
-        minimum respected), inside the tenant's funding policy. Returns the USD taken from the
-        wallet (0 = the card already held enough), or ``None`` when the top-up is not allowed or
-        could not be confirmed."""
-        short = (need - available).quantize(Decimal(1), rounding=ROUND_CEILING)
-        if short <= 0:
-            return Decimal(0)
-        if not pol.auto_recharge or short > pol.allowance:
-            # the per-top-up cap, or what is left of today's cap, does not cover it
-            log.info("reuse skipped, over the funding allowance card=%s", card_id)
-            return None
-        wallet = await self._wallet(True)
-        if wallet is None:
-            log.info("reuse skipped, wallet unreadable card=%s", card_id)
-            return None
-        if wallet - (pol.reserved if pol.reserved > 0 else Decimal(0)) < short:
-            log.info("reuse skipped, wallet short card=%s", card_id)
-            return None
-        try:
-            await self.client.request(
-                "POST",
-                "/cards/recharge",
-                json_body={"card_id": card_id, "amount": int(short)},
-                idempotency_key=f"zzreuse:{card_id}:{key}"[:80],
-                endpoint="cards.recharge",
-            )
-        except SupplierError as exc:
-            # any unclear answer may hide an executed top-up: the card keeps it (the next order
-            # finds a card with more on it), but this order does not go out on an unknown balance
-            log.warning("dedicated card reuse top-up refused reason=%s", exc.reason)
-            return None
-        return short
-
-    async def _refreeze(self, card_id: int, key: str) -> None:
-        """Put a card we unfroze but did not use back to FROZEN. A refusal leaves a LIVE card with
-        money on it that no job row names, so the id is remembered for :meth:`take_abandoned` and
-        the engine warns staff: the order's own unswept-card warning does not cover it, because the
-        order went out on a different card (security review of #197)."""
-        try:
-            await self.client.request(
-                "POST",
-                "/cards/freeze",
-                json_body={"card_id": card_id, "freeze": True},
-                idempotency_key=f"zzrefreeze:{card_id}:{key}"[:80],
-            )
-        except SupplierError as exc:
-            log.warning("dedicated card re-freeze refused card=%s reason=%s", card_id, exc.reason)
-            self._abandoned.add(str(card_id))
-
-    def take_abandoned(self) -> tuple[str, ...]:
-        """ADR-079: the cards this adapter unfroze, could not use and could not freeze again,
-        cleared as they are read (the caller reports them once)."""
-        out = tuple(sorted(self._abandoned))
-        self._abandoned.clear()
-        return out
+        return all(r.get("status") in ("DECLINED", "REJECTED") for r in rows)
 
     async def _funding_card_problem(
         self, spec: dr.DirectSpec, cost: Money | None
@@ -2394,7 +2230,6 @@ class DedicatedCard:
     last4: str | None
     loaded: Decimal  # USD put on the card
     spent: Decimal  # USD taken from the wallet (load + opening fee)
-    reused: bool = False  # ADR-079: a kept card taken back into use, so no opening fee was paid
 
 
 @dataclass(frozen=True)

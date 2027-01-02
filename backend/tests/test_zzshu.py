@@ -22,7 +22,8 @@ import pytest
 from app.core import funding as fs
 from app.devtools.mock_zovocard import MockZovo
 from app.devtools.mock_zzshu import OK_KEY, MockZzshu, create_mock_zzshu
-from app.procurement.engine import direct_order_state, sweep_held_cards
+from app.procurement import routing
+from app.procurement.engine import direct_order_state
 from app.suppliers.base import OfferSpec
 from app.suppliers.zzshu import ZzshuClient, ZzshuConfig, ZzshuSupplier, zzshu_spec
 from tests.test_procurement_card_modes import _audit, _funding
@@ -52,7 +53,7 @@ def _vendor() -> MockZovo:
 async def _both(env, dup, vendor, zz, *, zz_priority=20, zovo_priority=10, zovo=True):  # noqa: F811
     """ZovoCard (fixed funding card 4242, GPT plus) and zzshu (plus / PH) as two sources of the
     one product; the funding switches on, as production has them."""
-    await _funding(env, auto_recharge=True, zzshu_card_hold_days=0)  # ADR-066 tested on its own
+    await _funding(env, auto_recharge=True)
     zsid = None
     if zovo:
         zsid, _o = await _zovo(dup, vendor, GPT, priority=zovo_priority)
@@ -185,7 +186,7 @@ async def test_a_precharge_failure_fails_over_to_zzshu_with_a_dedicated_card(env
     assert row[1]["from_ref"] == str(zovo_ref) and row[0] == "warning"
     assert any(e.get("code") == "precharge_failover" for e in job.progress["events"])
     # one NEW card for the order, loaded with 25 x 1.2 = 30; the leftover goes back and the card
-    # is FROZEN, never deleted (ADR-079). This shop rests cards for 0 days, so it is reusable now.
+    # is FROZEN: never deleted, never used again (ADR-096)
     assert vendor.card_opens == 1
     card = vendor.next_card
     assert job.card_id == str(card) and job.card_last4 == f"{card:012d}"[-4:]
@@ -197,7 +198,7 @@ async def test_a_precharge_failure_fails_over_to_zzshu_with_a_dedicated_card(env
     assert Decimal(opened["loaded"]) == 30 and swept["swept"] is True
     assert swept["frozen"] is True and Decimal(swept["leftover"]) == 29
     assert any(e.get("code") == "card_frozen" for e in job.progress["events"])
-    assert job.card_kept_at is not None and job.card_hold_until is None
+    assert job.card_kept_at is None and job.card_hold_until is None
     cards = (await buyer.post(f"/api/v1/orders/{order['id']}/reveal")).json()["cards"]
     assert cards[0]["code"].startswith("gpt/plus----") and "DIRECT-" not in cards[0]["code"]
     # the zzshu order was sent with the card that was opened for it and the buyer's session
@@ -259,44 +260,115 @@ async def test_staff_make_zzshu_primary_by_priority_and_back(env, dup):  # noqa:
     assert zz.creates == 1 and vendor.direct_executions == 1
 
 
-async def test_repeated_precharge_failures_start_a_cooldown_that_sends_new_jobs_to_zzshu(
-    env,
-    dup,  # noqa: F811
-):
+async def _paused(env) -> dict[str, int]:
+    """supplier code -> seconds left behind the others (ChatGPT)"""
+    out = {}
+    async for k in env.res.redis.scan_iter("rl:proc:cool:*"):
+        _a, _b, _c, sid, product = (k.decode() if isinstance(k, bytes) else k).split(":")
+        code = await env.scalar("SELECT code FROM suppliers WHERE id = cast(:s AS uuid)", s=sid)
+        assert product == "gpt"
+        out[code] = await env.res.redis.ttl(k)
+    return out
+
+
+async def test_three_failures_in_a_row_move_a_source_behind_the_others(env, dup):  # noqa: F811
     vendor, zz = _vendor(), MockZzshu()
     _zovo_failing(vendor)
     await _both(env, dup, vendor, zz)
-    for _ in range(3):  # three pre-charge failures within the hour, each rescued by zzshu
+    for n in range(3):  # three uncharged failures in a row, each rescued by zzshu
+        assert await _paused(env) == {}, n
         buyer, order = await _order(dup)
         await _wait(env, dup, order, buyer)
     assert vendor.direct_executions == 3 and zz.creates == 3
     (cool,) = await _audit(env, "procurement.direct_cooldown")
-    assert cool[0] == "critical" and cool[1]["failures"] == 3 and cool[1]["cooldown_s"] == 1800
+    assert cool[0] == "critical" and cool[1]["failures"] == 3 and cool[1]["cooldown_s"] == 86400
+    assert cool[1]["product"] == "gpt"
+    assert 86000 < (await _paused(env))["zovocard"] <= 86400
     # the 4th order goes to zzshu FIRST: ZovoCard is not asked at all
     buyer, order = await _order(dup)
     await _wait(env, dup, order, buyer)
     assert vendor.direct_executions == 3 and zz.creates == 4
-    # the cool-down is announced once, and it ends by itself (the key expires)
     assert len(await _audit(env, "procurement.direct_cooldown")) == 1
-    keys = [k async for k in env.res.redis.scan_iter("rl:proc:cool:*")]
-    assert len(keys) == 1 and 0 < await env.res.redis.ttl(keys[0]) <= 1800
-    await env.res.redis.delete(*keys)
+    # the pause is over (the key expires): one more failure pauses it again, for two days
+    sid = await env.scalar("SELECT id FROM suppliers WHERE code = 'zovocard'")
+    await env.res.redis.delete(routing.pause_key(sid, "gpt"))
+    buyer, order = await _order(dup)
+    await _wait(env, dup, order, buyer)
+    assert vendor.direct_executions == 4 and 172000 < (await _paused(env))["zovocard"] <= 172800
+    # a finished order clears the count
+    await env.res.redis.delete(routing.pause_key(sid, "gpt"))
     _zovo_failing(vendor, "completed", "settled")
     buyer, order = await _order(dup)
     await _wait(env, dup, order, buyer)
-    assert vendor.direct_executions == 4  # ZovoCard first again
+    assert vendor.direct_executions == 5 and await _paused(env) == {}
+    assert await env.res.redis.get(routing.streak_key(sid, "gpt")) is None
 
 
-async def test_a_cooling_zovocard_is_still_used_when_nothing_else_is_left(env, dup):  # noqa: F811
+async def test_a_paused_source_is_still_used_when_nothing_else_is_left(env, dup):  # noqa: F811
     vendor, zz = _vendor(), MockZzshu(points=0)
     await _both(env, dup, vendor, zz)
-    for k in await env.res.redis.keys("rl:proc:cool:*"):
-        await env.res.redis.delete(k)
     sid = await env.scalar("SELECT id FROM suppliers WHERE code = 'zovocard'")
-    await env.res.redis.set(f"rl:proc:cool:{sid}", "1", ex=600)
+    await env.res.redis.set(routing.pause_key(sid, "gpt"), "3", ex=600)
     buyer, order = await _order(dup)
     await _wait(env, dup, order, buyer)
-    assert vendor.direct_executions == 1 and zz.creates == 0  # zzshu has no point; demoted != off
+    assert vendor.direct_executions == 1 and zz.creates == 0  # zzshu has no point; paused != off
+
+
+async def test_failures_of_another_product_do_not_count(env):
+    import uuid
+
+    sid, redis = uuid.uuid4(), env.res.redis
+    for _ in range(2):
+        assert await routing.failed(redis, sid, "gemini") is None
+    assert await routing.failed(redis, sid, "gpt") is None
+    assert await routing.failed(redis, sid, "gemini") == (3, 86400)
+    assert await routing.behind(redis, sid, "gemini") and not await routing.behind(
+        redis, sid, "gpt"
+    )
+    for n in range(4, 20):  # a day longer each time, a week at most
+        await redis.delete(routing.pause_key(sid, "gemini"))
+        assert await routing.failed(redis, sid, "gemini") == (n, 86400 * min(n - 2, 7))
+    await routing.worked(redis, sid, "gemini")
+    assert not await routing.behind(redis, sid, "gemini")
+
+
+# ------------------------------------------------------------------ a promotion (no points)
+def test_when_zzshu_goes_first():
+    now = datetime(2027, 1, 2, 12, tzinfo=timezone.utc)
+    free = {"order_points": 0, "order_points_at": (now - timedelta(days=1)).isoformat()}
+    assert not routing.promotion({"zzshu_first": "off"}, free, now)
+    assert routing.promotion({"zzshu_first": "on"}, None, now)
+    assert routing.promotion({"zzshu_first": "on", "zzshu_first_until": "2027-01-02"}, None, now)
+    assert not routing.promotion(
+        {"zzshu_first": "on", "zzshu_first_until": "2027-01-01"}, None, now
+    )
+    assert routing.promotion({"zzshu_first": "auto"}, free, now)
+    assert not routing.promotion({"zzshu_first": "auto"}, {**free, "order_points": 1}, now)
+    assert not routing.promotion({"zzshu_first": "auto"}, free, now + timedelta(days=3))
+    assert not routing.promotion({"zzshu_first": "auto"}, None, now)
+    assert fs.normalize(None)["zzshu_first"] == "off"
+    for bad in ({"zzshu_first": "yes"}, {"zzshu_first_until": "tomorrow"}):
+        with pytest.raises(ValueError):
+            fs.validate(bad)
+
+
+async def test_during_a_promotion_zzshu_goes_first_and_auto_follows_the_points(env, dup):  # noqa: F811
+    vendor, zz = _vendor(), MockZzshu(cost=0)
+    await _both(env, dup, vendor, zz)  # ZovoCard has the better priority
+    await _funding(env, auto_recharge=True, zzshu_first="on")
+    buyer, order = await _order(dup)
+    await _wait(env, dup, order, buyer)
+    assert zz.creates == 1 and vendor.direct_executions == 0
+    kept = await env.scalar("SELECT settings->>'order_points' FROM suppliers WHERE code = 'zzshu'")
+    assert kept == "0"  # what the vendor charged for it
+    await _funding(env, auto_recharge=True, zzshu_first="auto")
+    zz.cost = 1  # the promotion ends: this order still goes there, and tells
+    buyer, order = await _order(dup)
+    await _wait(env, dup, order, buyer)
+    assert zz.creates == 2 and vendor.direct_executions == 0
+    buyer, order = await _order(dup)
+    await _wait(env, dup, order, buyer)
+    assert zz.creates == 2 and vendor.direct_executions == 1
 
 
 # ------------------------------------------------------------------ the dedicated card
@@ -321,240 +393,116 @@ async def test_without_the_auto_recharge_switch_no_card_is_opened(env, dup):  # 
     assert job.state == "fulfilled" and vendor.direct_executions == 1  # ZovoCard took it
 
 
-async def test_a_zzshu_order_that_fails_ends_with_staff_and_the_card_is_swept(env, dup):  # noqa: F811
+async def test_a_failed_zzshu_order_moves_on_only_when_its_card_paid_nothing(env, dup):  # noqa: F811
     vendor, zz = _vendor(), MockZzshu(final="failed")
     await _both(env, dup, vendor, zz, zz_priority=5)
+    buyer, order = await _order(dup)
+    await _wait(env, dup, order, buyer)  # the issuer lists no payment on the card: next source
+    job = await _job(dup, order)
+    assert vendor.direct_executions == 1 and zz.creates == 1 and job.state == "fulfilled"
+    assert vendor.cards[vendor.next_card]["status"] == "FROZEN"
+    assert any(e.get("code") == "failed" for e in job.progress["events"])
+    (row,) = await _audit(env, "procurement.precharge_failover")
+    assert row[1]["from"] == "zzshu" and row[1]["to"] == "zovocard"
+
+
+@pytest.mark.parametrize("read", ["charged", "unreadable"])
+async def test_a_failed_zzshu_order_that_may_have_charged_stays_with_staff(
+    env,
+    dup,  # noqa: F811
+    monkeypatch,
+    read,
+):
+    from app.suppliers.base import Outcome, SupplierError
+
+    vendor, zz = _vendor(), MockZzshu(final="failed")
+    await _both(env, dup, vendor, zz, zz_priority=5)
+
+    async def charges(self, card_id, **kw):
+        if read == "unreadable":
+            raise SupplierError("down", outcome=Outcome.RETRYABLE, error_code="http_500")
+        return [{"status": "DECLINED"}, {"status": "PENDING"}]
+
+    monkeypatch.setattr(type(vendor_supplier(dup)), "card_charges", charges)
     _b, order = await _order(dup)
     await _settle(dup, 8)
     job = await _job(dup, order)
     assert job.state == "needs_manual" and job.error_code == "order_failed"
-    assert vendor.direct_executions == 0 and zz.creates == 1  # no third source is tried
-    assert vendor.cards[vendor.next_card]["status"] == "FROZEN"  # kept for the next order
-    assert any(e.get("code") == "failed" for e in job.progress["events"])
+    assert vendor.direct_executions == 0 and zz.creates == 1
 
 
-async def test_a_definite_refusal_sweeps_the_card_and_goes_to_staff(env, dup):  # noqa: F811
+async def test_a_definite_refusal_freezes_the_card_and_goes_to_the_next_source(env, dup):  # noqa: F811
     vendor, zz = _vendor(), MockZzshu(create="refuse_region")
     await _both(env, dup, vendor, zz, zz_priority=5)
-    _b, order = await _order(dup)
-    await _settle(dup, 5)
-    job = await _job(dup, order)
-    # nothing was created, so nothing was charged; the card goes back and staff decide
-    assert job.state == "needs_manual" and job.error_code == "region_not_offered"
-    assert zz.creates == 1 and vendor.direct_executions == 0 and not job.upstream_ref
-    # ADR-079: nothing was ever charged on it, so it is the cheapest card the next order can have
-    assert vendor.cards[vendor.next_card]["status"] == "FROZEN"
+    buyer, order = await _order(dup)
+    await _wait(env, dup, order, buyer)
+    # nothing was created there, so nothing was charged
+    assert zz.creates == 1 and vendor.direct_executions == 1
+    assert vendor.card_opens == 1 and vendor.cards[vendor.next_card]["status"] == "FROZEN"
     assert not await _audit(env, "procurement.zzshu_card_unswept")
 
 
-# ----------------------------------------------- the rest and the reuse (ADR-066 / ADR-079)
-async def test_a_finished_order_freezes_the_card_and_the_sweeper_keeps_it(env, dup):  # noqa: F811
-    """ADR-066 (owner 2026-12-11) + ADR-079 (owner 2026-12-18): the card of a finished order is
-    refunded and FROZEN, never deleted: it refuses any later charge while a late refund from the
-    vendor still lands on it. When its rest is over the engine marks it REUSABLE - the issuer only
-    freezes cards, and opening one costs a fee."""
-    vendor, zz = _vendor(), MockZzshu()
+async def test_a_refusal_without_another_source_keeps_its_reason(env, dup):  # noqa: F811
+    vendor, zz = _vendor(), MockZzshu(create="refuse_region")
     await _both(env, dup, vendor, zz, zz_priority=5)
-    await _funding(env, auto_recharge=True)  # the default rest: 7 days
-    buyer, order = await _order(dup)
-    await _wait(env, dup, order, buyer)
-    job = await _job(dup, order)
-    card = vendor.next_card
-    assert job.state == "fulfilled" and vendor.card_opens == 1
-    assert vendor.cards[card]["status"] == "FROZEN"
-    assert vendor.card_refunds == [(card, 29.0)]  # the vendor's minimum stays on the card
-    assert job.card_hold_until is not None and job.card_kept_at is None  # resting, not reusable
-    assert job.card_hold_until > datetime.now(timezone.utc) + timedelta(days=6)
-    codes = [e.get("code") for e in job.progress["events"]]
-    assert "card_frozen" in codes and "card_swept" not in codes
-    assert not await _audit(env, "procurement.zzshu_card_unswept")  # frozen is not left behind
-    _opened, frozen = await _card_rows(env)
-    assert frozen["frozen"] is True and frozen["hold_until"]
-    assert Decimal(frozen["leftover"]) == 29  # what MOVED; the minimum stays on the card
-    # the rest is over
-    await _sql(env, "UPDATE procurement_jobs SET card_hold_until = now() - interval '1 day'")
-    assert await sweep_held_cards(dup.ctx, force=True) == 1
-    assert vendor.cards[card]["status"] == "FROZEN"  # still frozen, still ours
-    assert vendor.card_deletes == 0  # ADR-079: the sweeper deletes nothing at all
-    job = await _job(dup, order)
-    assert job.card_hold_until is None and job.card_kept_at is not None
-    assert any(e.get("code") == "card_kept" for e in job.progress["events"])
-    rows = [
-        r[0]
-        for r in await _rows(
-            env, "SELECT detail FROM audit_log WHERE action = 'procurement.zzshu_card' ORDER BY id"
-        )
-    ]
-    assert len(rows) == 3  # opened, frozen, kept
-    assert rows[-1]["kept"] is True and rows[-1]["frozen"] is True
-    assert rows[-1]["swept"] is False and Decimal(rows[-1]["balance"]) == 1
-    assert await sweep_held_cards(dup.ctx, force=True) == 0  # nothing resting any more
-
-
-async def test_the_next_order_reuses_the_kept_card_instead_of_opening_one(env, dup):  # noqa: F811
-    """The owner's rule of 2026-12-18: every open costs the issuer's fee, so a kept card is taken
-    back into use - unfrozen and topped up - and only a shop with no usable card opens a new one."""
-    vendor, zz = _vendor(), MockZzshu()
-    await _both(env, dup, vendor, zz, zz_priority=5)
-    await _funding(env, auto_recharge=True, zzshu_card_hold_days=0)  # reusable at once
-    buyer, order = await _order(dup)
-    await _wait(env, dup, order, buyer)
-    card = vendor.next_card
-    first = await _job(dup, order)
-    assert first.card_kept_at is not None and vendor.cards[card]["status"] == "FROZEN"
-    opens_before, recharges_before = vendor.card_opens, vendor.card_recharges
-    # the second order of the same shop
-    buyer2, order2 = await _order(dup)
-    await _wait(env, dup, order2, buyer2)
-    job2 = await _job(dup, order2)
-    assert job2.state == "fulfilled"
-    assert job2.card_id == str(card)  # the SAME card, taken back into use
-    assert vendor.card_opens == opens_before  # no new card, so no opening fee
-    assert vendor.card_recharges == recharges_before + 1  # only the top-up moved money
-    assert any(e.get("code") == "card_reused" for e in job2.progress["events"])
-    reuse = [
-        r[0]
-        for r in await _rows(
-            env, "SELECT detail FROM audit_log WHERE action = 'procurement.zzshu_card' ORDER BY id"
-        )
-        if r[0].get("reused")
-    ]
-    assert reuse and reuse[0]["card_id"] == str(card)
-    # the card is frozen again after the second order, and the shop opened exactly one card for
-    # two orders - the point of the owner's rule
-    assert vendor.cards[card]["status"] == "FROZEN" and vendor.card_opens == 1
-    assert vendor.card_deletes == 0 and vendor.card_refunds == [(card, 29.0), (card, 29.0)]
-    # security review of #197 (H1): the reuse's top-up is wallet money, so it is recorded next to
-    # the open and counts against the daily cap. Keyed per card it collided with the open's row
-    # and recorded NOTHING - no funding row, no audit row, nothing counted.
-    funding = await _rows(
+    _b, order = await _order(dup)
+    await _sql(
         env,
-        "SELECT kind, amount::text, card_id FROM procurement_fundings "
-        "WHERE card_id = :c ORDER BY created_at",
-        c=str(card),
+        "UPDATE supplier_offers SET enabled = false WHERE supplier_id IN "
+        "(SELECT id FROM suppliers WHERE code = 'zovocard')",
     )
-    assert [r[0] for r in funding] == ["open", "reuse"], funding
-    assert all(Decimal(r[1]) > 0 for r in funding)
-    reused_audit = await _rows(
-        env, "SELECT 1 FROM audit_log WHERE action = 'procurement.card_reused'"
-    )
-    assert reused_audit, "a reuse writes its own audit row"
-    # (H2) exactly ONE job row parks the card: the first order's row handed it on when the second
-    # took it, so a third order can never be handed the same card while order two holds it
-    kept = await _rows(
-        env,
-        "SELECT id::text FROM procurement_jobs WHERE card_kept_at IS NOT NULL AND card_id = :c",
-        c=str(card),
-    )
-    assert [r[0] for r in kept] == [str(job2.id)], kept
+    await _settle(dup, 5)
+    job = await _job(dup, order)
+    assert job.state == "needs_manual" and job.error_code == "region_not_offered"
+    assert zz.creates == 1 and not job.upstream_ref
 
 
-async def test_a_reuse_over_the_funding_allowance_opens_a_new_card_instead(env, dup):  # noqa: F811
-    """Security review of #197 (H3): a reuse spends the same wallet as an open, so it answers to
-    the same caps. A top-up the tenant's allowance does not cover must not happen behind them."""
+# ------------------------------------------------- one card per order, frozen for good (ADR-096)
+async def test_every_order_gets_a_new_card_that_is_frozen_and_never_deleted(env, dup):  # noqa: F811
+    """Owner 2027-01-02: "a new card should be opened every time" and "just freeze it". On that day
+    a card that had paid three plans through ZZSHU was given to a fourth order and refused."""
     vendor, zz = _vendor(), MockZzshu()
     await _both(env, dup, vendor, zz, zz_priority=5)
-    await _funding(env, auto_recharge=True, zzshu_card_hold_days=0)
+    used = []
+    for n in range(1, 4):
+        buyer, order = await _order(dup)
+        await _wait(env, dup, order, buyer)
+        job = await _job(dup, order)
+        used.append(job.card_id)
+        assert vendor.card_opens == n and job.card_id == str(vendor.next_card)
+        assert job.card_kept_at is None and job.card_hold_until is None
+        codes = [e.get("code") for e in job.progress["events"]]
+        assert "card_opened" in codes and "card_frozen" in codes and "card_swept" not in codes
+    assert len(set(used)) == 3 and len({c["cardNumber"] for c in zz.seen_cards}) == 3
+    assert all(vendor.cards[int(c)]["status"] == "FROZEN" for c in used)
+    assert vendor.card_deletes == 0 and vendor.card_recharges == 0
+    kinds = await _rows(env, "SELECT DISTINCT kind FROM procurement_fundings")
+    assert {k[0] for k in kinds} <= {"open", "sweep"}
+
+
+@pytest.mark.parametrize("how", ["refused", "ignored"])
+async def test_a_card_that_is_not_confirmed_frozen_is_reported_not_deleted(
+    env,
+    dup,  # noqa: F811
+    monkeypatch,
+    how,
+):
+    vendor, zz = _vendor(), MockZzshu()
+    await _both(env, dup, vendor, zz, zz_priority=5)
+    if how == "refused":
+        vendor.refuse_freeze = True
+    else:  # the vendor says yes, but the card reads as active afterwards
+
+        async def still_active(self, card_id):
+            return ("ACTIVE", Decimal(1))
+
+        monkeypatch.setattr(type(vendor_supplier(dup)), "dedicated_card_state", still_active)
     buyer, order = await _order(dup)
     await _wait(env, dup, order, buyer)
     card = vendor.next_card
-    assert (await _job(dup, order)).card_kept_at is not None
-    # the kept card now holds the vendor's minimum only, so the next order needs a real top-up -
-    # and the shop's per-top-up cap is cut below it
-    await _funding(env, auto_recharge=True, zzshu_card_hold_days=0, per_topup_max_usd="5")
-    recharges_before = vendor.card_recharges
-    buyer2, order2 = await _order(dup)
-    await _wait(env, dup, order2, buyer2)
-    job2 = await _job(dup, order2)
-    assert job2.card_id != str(card)  # the kept card was left alone
-    assert vendor.card_recharges == recharges_before  # nothing was moved onto it
-    assert vendor.cards[card]["status"] == "FROZEN"  # and it is still frozen, not left live
-
-
-async def test_a_card_at_its_use_cap_or_gone_is_not_reused(env, dup):  # noqa: F811
-    """The owner's conditions - the card still exists and its remaining usage count meets the
-    requirements: a card the vendor says is used up, or no longer has, makes the order open a new
-    card instead, and never fails."""
-    vendor, zz = _vendor(), MockZzshu()
-    await _both(env, dup, vendor, zz, zz_priority=5)
-    await _funding(env, auto_recharge=True, zzshu_card_hold_days=0)
-    buyer, order = await _order(dup)
-    await _wait(env, dup, order, buyer)
-    kept = vendor.next_card
-    vendor.usage_remaining[kept] = 0  # the vendor: this card has no uses left for the product
-    buyer2, order2 = await _order(dup)
-    await _wait(env, dup, order2, buyer2)
-    job2 = await _job(dup, order2)
-    assert job2.state == "fulfilled" and job2.card_id != str(kept)  # a new card was opened
-    assert vendor.card_opens == 2
-    assert vendor.cards[kept]["status"] == "FROZEN"  # the capped card is left alone, not deleted
-
-
-async def test_a_kept_card_the_issuer_no_longer_has_is_forgotten(env, dup):  # noqa: F811
-    """A card deleted at the vendor (by staff, in the console) stops being a candidate: the rest
-    ends, nothing is marked reusable, and the next order opens its own card."""
-    vendor, zz = _vendor(), MockZzshu()
-    await _both(env, dup, vendor, zz, zz_priority=5)
-    await _funding(env, auto_recharge=True)
-    buyer, order = await _order(dup)
-    await _wait(env, dup, order, buyer)
-    card = vendor.next_card
-    vendor.cards[card]["status"] = "DELETED"  # staff deleted it at the issuer
-    await _sql(env, "UPDATE procurement_jobs SET card_hold_until = now() - interval '1 day'")
-    assert await sweep_held_cards(dup.ctx, force=True) == 1
-    job = await _job(dup, order)
-    assert job.card_hold_until is None and job.card_kept_at is None  # nothing to reuse
-    assert any(e.get("code") == "card_gone" for e in job.progress["events"])
-
-
-async def test_a_kept_card_is_never_offered_to_another_tenant(env, dup):  # noqa: F811
-    """Tenant isolation (AGENTS.md §1.4): the candidate query is pinned to the tenant and the
-    supplier, so one shop never pays with another shop's card."""
-    import uuid as _uuid
-    from dataclasses import replace as _replace
-
-    from app.core.db import tenant_session
-    from app.models import ProcurementJob
-    from app.procurement.engine import _offer_any, _reusable_cards
-
-    vendor, zz = _vendor(), MockZzshu()
-    await _both(env, dup, vendor, zz, zz_priority=5)
-    await _funding(env, auto_recharge=True, zzshu_card_hold_days=0)
-    buyer, order = await _order(dup)
-    await _wait(env, dup, order, buyer)
-    job = await _job(dup, order)
-    assert job.card_kept_at is not None
-    async with tenant_session(dup.ctx.maker, job.tenant_id) as db:
-        row = await db.get(ProcurementJob, job.id)
-        assert row is not None
-        offer = await _offer_any(db, row)
-        assert offer is not None
-        # the NEXT order of this shop is offered the card (a detached row stands in for it: the
-        # asker is always a different job, and the finished one never offers itself its own card)
-        mine = ProcurementJob(id=_uuid.uuid4(), tenant_id=job.tenant_id, kind="direct")
-        assert str(vendor.next_card) in await _reusable_cards(db, mine, offer)
-        assert await _reusable_cards(db, row, offer) == ()  # the holder itself: nothing to take
-        # the same card, asked about by a job of ANOTHER tenant (touching the tenant of a stored
-        # row is refused by row-level security, which is the point)
-        other = ProcurementJob(id=_uuid.uuid4(), tenant_id=_uuid.uuid4(), kind="direct")
-        assert await _reusable_cards(db, other, offer) == ()
-        # ... and this tenant asking about another supplier's cards is told nothing either
-        assert await _reusable_cards(db, mine, _replace(offer, supplier_id=_uuid.uuid4())) == ()
-        await db.rollback()
-
-
-async def test_a_hold_the_issuer_refuses_falls_back_to_the_delete(env, dup):  # noqa: F811
-    """A vendor that cannot freeze must not keep a live card: the ADR-054 delete still runs."""
-    vendor, zz = _vendor(), MockZzshu()
-    vendor.refuse_freeze = True
-    await _both(env, dup, vendor, zz, zz_priority=5)
-    await _funding(env, auto_recharge=True)
-    buyer, order = await _order(dup)
-    await _wait(env, dup, order, buyer)
-    job = await _job(dup, order)
-    assert vendor.cards[vendor.next_card]["status"] == "DELETED"
-    assert job.card_hold_until is None
-    assert any(e.get("code") == "card_swept" for e in job.progress["events"])
+    assert vendor.card_deletes == 0 and vendor.cards[card]["status"] != "DELETED"
+    (row,) = await _audit(env, "procurement.zzshu_card_unswept")
+    assert row[1]["card_id"] == str(card)
 
 
 async def test_the_console_order_read_never_finishes_the_card(env, dup):  # noqa: F811
@@ -572,10 +520,9 @@ async def test_the_console_order_read_never_finishes_the_card(env, dup):  # noqa
     state = await direct_order_state(dup.ctx, job.tenant_id, job.id)
     assert state["state"] == "completed"
     assert vendor.cards[card]["status"] == "ACTIVE"  # untouched: not refunded, frozen or deleted
-    assert vendor.card_refunds == [] and (await _job(dup, order)).card_hold_until is None
+    assert vendor.card_refunds == []
     await _settle(dup, 3)  # the engine's own read finishes it
     assert vendor.cards[card]["status"] == "FROZEN"
-    assert (await _job(dup, order)).card_hold_until is not None
 
 
 async def test_queue_full_retries_with_the_same_card(env, dup):  # noqa: F811
@@ -753,3 +700,84 @@ async def test_the_points_reading_is_stored_and_shown_to_staff(env, dup):  # noq
     assert row["points"] == 5 and row["points_at"]
     other = next(i for i in items if i["id"] == str(zsid))
     assert other["points"] is None and other["points_at"] is None
+
+
+# ------------------------------------------------------------------ the console's account page
+ZPATH = "/api/v1/admin/procurement/zzshu"
+
+
+async def test_staff_see_points_orders_and_a_masked_key(env, dup):  # noqa: F811
+    vendor, zz = _vendor(), MockZzshu(points=6)
+    await _both(env, dup, vendor, zz, zz_priority=5)
+    buyer, order = await _order(dup)
+    await _wait(env, dup, order, buyer)
+    await _sql(env, "UPDATE suppliers SET settings = '{}' WHERE code = 'zzshu'")
+    email = zz.orders["DIRECT-0001"]["email"]
+    from app.procurement import zzshu_account
+
+    sid = await env.scalar("SELECT id FROM suppliers WHERE code = 'zzshu'")
+    out = await zzshu_account.overview(dup.ctx, env.tenant_id, sid)
+    (row,) = out["orders"]
+    assert out["points"] == 6 and out["max_uses"] == 15 and out["used"] == 9
+    assert row["plan"] == "plus" and row["status"] == "success" and row["points"] == 1
+    assert row["card"] == f"{vendor.next_card:012d}"[-4:]
+    assert email and email not in json.dumps(out) and OK_KEY not in json.dumps(out)
+    # the console route: the same, plus what the newest finished order cost (Beijing -> UTC)
+    for who, status in (("agent", 200), ("admin", 200), ("buyer", 403)):
+        c, _u = await env.login(who)
+        r = await c.get(ZPATH)
+        assert r.status_code == status, (who, r.text)
+        if status == 200:
+            assert r.json()["points"] == 6 and r.json()["last_cost"] == 1
+            assert r.json()["last_cost_at"].startswith("2027-01-02T04:00:00")
+    staff, _u = await env.login("agent")
+    r = await staff.post(f"{ZPATH}/recharge", json={"code": "BIND-GOOD1234"})
+    assert r.status_code == 403
+
+
+async def test_a_recharge_from_the_console_is_confirmed_and_audited(env, dup):  # noqa: F811
+    from tests.authenticator import SoftKey
+    from tests.test_confirm_225 import ask
+    from tests.test_passkeys_224 import add_first, confirmed
+
+    vendor, zz = _vendor(), MockZzshu(points=6)
+    zz.card_keys = {"BIND-GOOD1234": 10}
+    await _both(env, dup, vendor, zz)
+    admin, _u = await env.login("admin")
+    key = SoftKey()
+    await add_first(admin, key)
+    body = {"code": "BIND-GOOD1234"}
+    conf = await ask(admin, "POST", f"{ZPATH}/recharge", body)
+    assert conf["lines"][0]["new"] == "…1234" and "GOOD" not in json.dumps(conf)
+    assert zz.points == 6  # nothing happened before the confirmation
+    r = await confirmed(admin, key, "POST", f"{ZPATH}/recharge", body)
+    assert r.status_code == 200 and r.json() == {"added": 10, "points": 16}, r.text
+    r = await confirmed(admin, key, "POST", f"{ZPATH}/recharge", body)  # used up now
+    assert r.status_code == 409 and r.json()["error"]["code"] == "recharge_refused"
+    rows = await _audit(env, "procurement.zzshu_recharge")
+    assert len(rows) == 2 and "GOOD" not in json.dumps([r[1] for r in rows])
+
+
+async def test_a_card_key_is_moved_into_our_api_key_once(env, dup, caplog):  # noqa: F811
+    from app.procurement import zzshu_account
+
+    caplog.set_level(logging.DEBUG)
+    vendor, zz = _vendor(), MockZzshu(points=6)
+    zz.card_keys = {"BIND-GOOD1234": 10, "BIND-LOST1234": 5}
+    await _both(env, dup, vendor, zz)
+    sid = await env.scalar("SELECT id FROM suppliers WHERE code = 'zzshu'")
+    args = (dup.ctx, env.tenant_id, sid)
+    assert await zzshu_account.recharge(*args, "BIND-GOOD1234") == {"added": 10, "points": 16}
+    assert await env.scalar("SELECT settings->>'points' FROM suppliers WHERE id = :s", s=sid) == (
+        "16"
+    )
+    for bad in ("BIND-GOOD1234", "BIND-NEVER999", "x", "BIND 12 34"):  # used up, unknown, malformed
+        with pytest.raises(zzshu_account.RechargeRefused):
+            await zzshu_account.recharge(*args, bad)
+    zz.recharge_lost = True
+    with pytest.raises(zzshu_account.RechargeUnclear):
+        await zzshu_account.recharge(*args, "BIND-LOST1234")
+    assert "BIND-GOOD1234" not in caplog.text and "BIND-LOST1234" not in caplog.text
+    zsid = await env.scalar("SELECT id FROM suppliers WHERE code = 'zovocard'")
+    with pytest.raises(LookupError):  # only the zzshu supplier has such an account
+        await zzshu_account.recharge(dup.ctx, env.tenant_id, zsid, "BIND-GOOD1234")

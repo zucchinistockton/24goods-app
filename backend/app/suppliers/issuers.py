@@ -22,7 +22,14 @@ from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any
 
-from app.suppliers.base import Balance, CardOpenState, FundingPolicy, Outcome, SupplierError
+from app.suppliers.base import (
+    Balance,
+    CardOpenState,
+    FundingPolicy,
+    Leftover,
+    Outcome,
+    SupplierError,
+)
 from app.suppliers.vmcardio.supplier import is_vm_card
 from app.suppliers.zovocard.supplier import DedicatedCard, DedicatedRead
 
@@ -124,48 +131,13 @@ class CardIssuers:
         sup = self._of(card_id)
         return await sup.read_dedicated_card(card_id) if sup is not None else None
 
-    async def finish_dedicated_card(
-        self, card_id: str, *, key: str, hold: bool = True
-    ) -> Decimal | None:
-        """ADR-079: finish the order's dedicated card at its issuer - refund the leftover and
-        FREEZE it, whoever issued it.
-
-        The security review of #197 asked for one exception: a card at an issuer that cannot take
-        it back into use (vmcardio has no usage read, so :func:`reuse_dedicated_card` never offers
-        its cards) stays frozen for ever, holding the vendor's minimum and one of the account's
-        card slots. The owner overruled that on 2026-12-18 - *"you cannot delete the card. If it
-        cannot be reused, try to freeze it instead ... keep the physical card"* - so nothing
-        deletes a card for being unreusable; staff decide what happens to those."""
+    async def finish_dedicated_card(self, card_id: str, *, key: str) -> Leftover | None:
+        """Finish the order's card at its issuer: the leftover goes back and the card is FROZEN. It
+        is never deleted and never used again (ADR-096)."""
         sup = self._of(card_id)
-        return (
-            await sup.finish_dedicated_card(card_id, key=key, hold=hold)
-            if sup is not None
-            else None
-        )
+        return await sup.finish_dedicated_card(card_id, key=key) if sup is not None else None
 
-    async def dedicated_card_state(self, card_id: str) -> tuple[str, Decimal] | None:
-        """ADR-079: the card's status and balance at its issuer, never its number."""
-        sup = self._of(card_id)
-        read = getattr(sup, "dedicated_card_state", None) if sup is not None else None
-        return await read(card_id) if read is not None else None
-
-    async def reuse_dedicated_card(
-        self, card_id: str, need: Decimal, key: str, pol: FundingPolicy, *, tier: str = "light"
-    ) -> DedicatedCard | None:
-        """ADR-079: take a kept card of this issuer back into use, topping it up inside ``pol``
-        (a reuse spends the same wallet as an open, so it obeys the same caps). ``None`` = this
-        card cannot be used now (including an issuer that cannot freeze, so keeps no cards): the
-        caller tries the next candidate and finally opens a new card."""
-        sup = self._of(card_id)
-        take = getattr(sup, "reuse_dedicated_card", None) if sup is not None else None
-        return await take(card_id, need, key, pol, tier=tier) if take is not None else None
-
-    def take_abandoned(self) -> tuple[str, ...]:
-        """ADR-079: across the issuers, the cards a reuse attempt left live (unfrozen, unused and
-        refused the re-freeze). Cleared as they are read, so each is reported once."""
-        out: list[str] = []
-        for _code, sup in self.issuers:
-            drain = getattr(sup, "take_abandoned", None)
-            if drain is not None:
-                out.extend(drain())
-        return tuple(out)
+    async def never_charged(self, card_id: str) -> bool:
+        """Does the issuer prove that this card paid nothing? (One that cannot tell: no.)"""
+        read = getattr(self._of(card_id), "never_charged", None)
+        return await read(card_id) if read is not None else False

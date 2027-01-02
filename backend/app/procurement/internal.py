@@ -33,9 +33,11 @@ from app.procurement import (
     service,
     sms,
     support_session,
+    zzshu_account,
 )
 from app.procurement.context import ProcurementContext
 from app.suppliers.direct_credential import DIRECT_PRODUCTS
+from app.suppliers.zovocard.client import ProductionWriteBlocked
 
 log = logging.getLogger("app.procurement.internal")
 
@@ -403,7 +405,7 @@ def create_procurement_app(ctx: ProcurementContext) -> Starlette:
             return _err(404, "not_found", "No ZovoCard supplier")
         if isinstance(exc, cardpool.SupplierDisabled):
             return _err(409, "supplier_disabled", "The supplier is disabled")
-        if isinstance(exc, cardpool.ProductionWritesDisabled):
+        if isinstance(exc, cardpool.ProductionWritesDisabled | ProductionWriteBlocked):
             return _err(
                 409, "production_writes_disabled", "Writes to a production supplier are disabled"
             )
@@ -486,6 +488,44 @@ def create_procurement_app(ctx: ProcurementContext) -> Starlette:
         except Exception as exc:
             return _card_error(exc)
 
+    async def zzshu_account_read(request: Request) -> JSONResponse:
+        """``POST /internal/zzshu/account {"tenant_id", "supplier_id", "page"}`` (ADR-096)."""
+        got = await _card_call(request, "proc:zzshu", 60)
+        if isinstance(got, JSONResponse):
+            return got
+        data, tid, sid = got
+        page = data.get("page", 1)
+        if sid is None or type(page) is not int or not 1 <= page <= 500:
+            return _err(422, "validation", "supplier_id and page (1-500) are required")
+        try:
+            return JSONResponse(await zzshu_account.overview(ctx, tid, sid, page), headers=NO_STORE)
+        except Exception as exc:
+            return _card_error(exc)
+
+    async def zzshu_recharge(request: Request) -> JSONResponse:
+        """``POST /internal/zzshu/recharge {"tenant_id", "supplier_id", "code"}``: the card key is
+        used for one vendor call and never logged or echoed."""
+        got = await _card_call(request, "proc:zzshu-write", 10)
+        if isinstance(got, JSONResponse):
+            return got
+        data, tid, sid = got
+        if sid is None:
+            return _err(422, "validation", "supplier_id is required")
+        try:
+            # shielded: a client disconnect must not cut the call off after it was sent
+            out = await asyncio.shield(
+                asyncio.ensure_future(
+                    zzshu_account.recharge(ctx, tid, sid, str(data.get("code") or ""))
+                )
+            )
+            return JSONResponse(out, headers=NO_STORE)
+        except zzshu_account.RechargeRefused:
+            return JSONResponse({"refused": "refused"}, headers=NO_STORE)
+        except zzshu_account.RechargeUnclear:
+            return JSONResponse({"refused": "unclear"}, headers=NO_STORE)
+        except Exception as exc:
+            return _card_error(exc)
+
     def _cdk_error(exc: Exception) -> JSONResponse:
         if isinstance(exc, redeem_admin.BadCode):
             return _err(422, "validation", "That is not a redemption code")
@@ -531,6 +571,8 @@ def create_procurement_app(ctx: ProcurementContext) -> Starlette:
         routes=[
             Route("/internal/redeem/cdk-status", redeem_cdk_status, methods=["POST"]),
             Route("/internal/redeem/cdk-set", redeem_cdk_set, methods=["POST"]),
+            Route("/internal/zzshu/account", zzshu_account_read, methods=["POST"]),
+            Route("/internal/zzshu/recharge", zzshu_recharge, methods=["POST"]),
             Route("/internal/cards/pool", cards_pool, methods=["POST"]),
             Route("/internal/cards/schedule", cards_schedule, methods=["POST"]),
             Route("/internal/cards/rules", cards_rules, methods=["POST"]),

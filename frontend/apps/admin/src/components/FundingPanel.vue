@@ -43,7 +43,6 @@ const form = reactive({
   issuers: '',
   vmBins: '',
   vmReserve: '',
-  holdDays: '',
   reuseDays: '',
   productBins: Object.fromEntries(PRODUCT_BIN_KEYS.map((k) => [k, ''])) as Record<ProductBinKey, string>,
 })
@@ -67,7 +66,6 @@ function fill(v: FundingView) {
     issuers: (v.settings.zzshu_card_issuers ?? ['zovocard']).join(' '),
     vmBins: (v.settings.vmcardio_bin_priority ?? []).join(' '),
     vmReserve: String(v.settings.vmcardio_reserve_slots ?? 1),
-    holdDays: String(v.settings.zzshu_card_hold_days ?? 7),
     reuseDays: String(v.settings.card_reuse_after_days ?? 40),
     productBins: Object.fromEntries(
       PRODUCT_BIN_KEYS.map((k) => [k, (v.settings.bin_priority_by_product?.[k] ?? []).join(' ')]),
@@ -125,7 +123,6 @@ function validate(): boolean {
     errors.issuers = t('funding.err.issuers')
   if (vmBins.value.length > 20 || vmBins.value.some((b) => !BIN_RE.test(b))) errors.vmBins = t('funding.err.vmBins')
   if (!/^\d{1,3}$/.test(form.vmReserve.trim()) || Number(form.vmReserve) > 100) errors.vmReserve = t('funding.err.vmReserve')
-  if (!/^\d{1,2}$/.test(form.holdDays.trim()) || Number(form.holdDays) > 90) errors.holdDays = t('funding.err.holdDays')
   const reuse = Number(form.reuseDays)
   if (!/^\d{1,3}$/.test(form.reuseDays.trim()) || (reuse !== 0 && (reuse < 30 || reuse > 365))) errors.reuseDays = t('funding.err.reuseDays')
   if (Object.values(productBins.value).some((l) => l.length > 20 || l.some((b) => !BIN_RE.test(b))))
@@ -150,7 +147,6 @@ const changed = computed(() => {
     (s.zzshu_card_issuers ?? []).join(' ') !== issuers.value.join(' ') ||
     (s.vmcardio_bin_priority ?? []).join(' ') !== vmBins.value.join(' ') ||
     Number(s.vmcardio_reserve_slots ?? 1) !== Number(form.vmReserve) ||
-    Number(s.zzshu_card_hold_days ?? 7) !== Number(form.holdDays) ||
     Number(s.card_reuse_after_days ?? 40) !== Number(form.reuseDays) ||
     !sameProductBins(s.bin_priority_by_product, productBins.value)
   )
@@ -177,7 +173,6 @@ async function save() {
         zzshu_card_issuers: issuers.value,
         vmcardio_bin_priority: vmBins.value,
         vmcardio_reserve_slots: Number(form.vmReserve),
-        zzshu_card_hold_days: Number(form.holdDays),
         card_reuse_after_days: Number(form.reuseDays),
         bin_priority_by_product: productBins.value,
       }),
@@ -241,10 +236,6 @@ const when = (iso: string | null) => (iso ? iso.replace('T', ' ').slice(0, 16) +
         <el-form-item :label="t('funding.zzshuPoints')" :error="errors.zzshu_points_alert">
           <el-input v-model="form.zzshu_points_alert" inputmode="numeric" class="alert-input" />
           <div class="muted small">{{ t('funding.zzshuPointsHint') }}</div>
-        </el-form-item>
-        <el-form-item :label="t('funding.holdDays')" :error="errors.holdDays">
-          <el-input v-model="form.holdDays" inputmode="numeric" class="alert-input" />
-          <div class="muted small">{{ t('funding.holdDaysHint') }}</div>
         </el-form-item>
         <el-form-item :label="t('funding.reuseDays')" :error="errors.reuseDays">
           <el-input v-model="form.reuseDays" inputmode="numeric" class="alert-input" />

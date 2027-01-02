@@ -77,42 +77,24 @@ async def test_open_read_and_sweep_a_card_and_log_no_card_data(caplog):
     assert read.secret is not None and read.secret.pan == c["card_number"]
     assert read.last4 == c["card_number"][-4:]
     leftover = await sup.finish_dedicated_card(card.id)
-    assert leftover == 30 and c["status"] == "DELETED" and state.balance == 500
-    assert await sup.finish_dedicated_card(card.id) == 0  # already deleted: nothing to move
+    # refunded and FROZEN (the vendor's word is CANCELLED): never deleted, never used again
+    assert leftover == Decimal("29.90") and leftover.frozen and leftover.refunded
+    assert c["status"] == "CANCELLED" and state.balance == Decimal("499.90")
+    again = await sup.finish_dedicated_card(card.id)
+    assert again == 0 and again.frozen and c["status"] == "CANCELLED"  # nothing more to move
     text = caplog.text + repr(read) + repr(card)
     assert c["card_number"] not in text and c["cvv"] not in text
     await sup.aclose()
 
 
-async def test_a_held_card_is_refunded_and_frozen_then_deleted(caplog):
-    """ADR-066: ``hold`` refunds and FREEZES (the vendor calls it ``CANCELLED``); the card keeps
-    the vendor's minimum until the delete, which brings it back."""
-    caplog.set_level(logging.DEBUG)
-    state = MockVmcardio()
-    sup = _supplier(state)
-    card = await sup.open_dedicated_card(Decimal("30"), POL, KEY)
-    (c,) = state.cards.values()
-    kept = await sup.finish_dedicated_card(card.id, hold=True)
-    assert kept == Decimal("29.90") and getattr(kept, "frozen", False) is True
-    assert c["status"] == "CANCELLED" and state.balance == Decimal("499.90")
-    assert float(c["available_amount"]) == 0.10
-    # the hold is over: the rest comes back and the card goes
-    leftover = await sup.finish_dedicated_card(card.id, hold=False)
-    assert leftover == Decimal("0.10") and getattr(leftover, "frozen", False) is False
-    assert c["status"] == "DELETED" and state.balance == 500
-    await sup.aclose()
-
-
-async def test_a_refused_freeze_deletes_the_card_instead():
+async def test_a_refused_freeze_is_reported_and_deletes_nothing():
     state = MockVmcardio()
     state.refuse_freeze = True
     sup = _supplier(state)
     card = await sup.open_dedicated_card(Decimal("30"), POL, KEY)
     (c,) = state.cards.values()
-    leftover = await sup.finish_dedicated_card(card.id, hold=True)
-    # the refund ran, then the freeze was refused: the delete brings the rest back
-    assert leftover == 30 and getattr(leftover, "frozen", False) is False
-    assert c["status"] == "DELETED" and state.balance == 500
+    assert await sup.finish_dedicated_card(card.id) is None  # staff are told
+    assert c["status"] == "ACTIVE"
     await sup.aclose()
 
 
@@ -254,7 +236,7 @@ async def test_finish_reports_returned_only_when_the_refund_succeeded():
     card = await sup.open_dedicated_card(Decimal("30"), POL, KEY)
     state.refund = "refuse"
     left = await sup.finish_dedicated_card(card.id)
-    assert left == 30 and left.refunded is False  # deleted WITH the balance (the vendor returns it)
+    assert left == 0 and left.refunded is False and left.frozen  # frozen with the money on it
     card2 = await sup.open_dedicated_card(Decimal("30"), POL, KEY + "2")
     state.refund = "ok"
     left2 = await sup.finish_dedicated_card(card2.id)
@@ -316,8 +298,8 @@ class _Stub:
         self.reads = [*getattr(self, "reads", []), card_id]
         return None
 
-    async def finish_dedicated_card(self, card_id, *, key="", hold=True):
-        self.held, self.key = hold, key  # ADR-066 / ADR-079: freeze and keep, keyed per order
+    async def finish_dedicated_card(self, card_id, *, key=""):
+        self.key = key  # keyed per order
         return Decimal(7)
 
     async def open_dedicated_card(self, need, pol, key, state=None):
@@ -419,9 +401,8 @@ async def test_a_card_is_read_and_finished_by_its_own_issuer():
     card = await issuers.open_dedicated_card(Decimal(30), POL, KEY)
     read = await issuers.read_dedicated_card(card.id)
     assert read is not None and read.secret is not None
-    # ADR-079: the facade keys the finish by the order it finishes, and a vmcardio card is kept
-    # frozen like a ZovoCard one (``hold=False`` here is the staff / fallback delete)
-    assert await issuers.finish_dedicated_card(card.id, key="job1", hold=False) == 30
+    assert await issuers.finish_dedicated_card(card.id, key="job1") == Decimal("29.90")
+    assert await issuers.never_charged(card.id) is False  # this issuer cannot tell
     # a plain number belongs to ZovoCard, never to vmcardio
     assert await issuers.read_dedicated_card("12345") is None and zovo.reads == ["12345"]
     assert await issuers.finish_dedicated_card("12345", key="job1") == 7
@@ -550,7 +531,6 @@ async def _setup(env, dup, vendor, vm, *, zz=None, issuers=None):  # noqa: F811
     await _funding(
         env,
         auto_recharge=True,
-        zzshu_card_hold_days=0,  # ADR-066: the hold has its own tests (test_zzshu)
         **({"zzshu_card_issuers": issuers} if issuers else {}),
     )
     # the ZovoCard source stays enabled (the checkout pre-check needs one) but behind zzshu

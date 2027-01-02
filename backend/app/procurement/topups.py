@@ -24,8 +24,7 @@ from app.procurement.funding import never_funding_cards
 from app.suppliers.base import FundingPolicy, job_idempotency_key
 
 COUNTED = ("planned", "sent", "done")
-# a ``sweep`` brings money back: never counted (ADR-049). ``reuse`` is the top-up of a KEPT card
-# taken back into use (ADR-079): wallet money on a card, so it counts exactly like an ``open``.
+# a ``sweep`` brings money back: never counted (ADR-049). ``reuse`` rows exist from before ADR-096.
 SPENDING = ("recharge", "open", "reuse")
 PREFERRED_MAX = 5
 
@@ -157,16 +156,6 @@ def sweep_on(settings: dict[str, object]) -> bool:
     return settings.get("auto_recharge") is True and settings.get("sweep_leftover") is True
 
 
-def hold_days(settings: dict[str, object]) -> int:
-    """ADR-066 / ADR-079: how many days a zzshu dedicated card RESTS - frozen at the issuer, where
-    a late refund can still land on it - before the next order may take it back into use
-    (0 = reusable as soon as the order is over). The card is never deleted."""
-    try:
-        return max(0, min(90, int(settings.get("zzshu_card_hold_days", 7))))  # type: ignore[arg-type]
-    except (TypeError, ValueError):
-        return 7
-
-
 async def _record(
     db: AsyncSession,
     *,
@@ -197,35 +186,25 @@ async def _record(
     return bool(res.rowcount)  # type: ignore[attr-defined]
 
 
-async def record_open(
-    db: AsyncSession, job: ProcurementJob, card_id: str, amount: Decimal, *, reused: bool = False
-) -> None:
+async def record_open(db: AsyncSession, job: ProcurementJob, card_id: str, amount: Decimal) -> None:
     """ADR-049: a fresh check opened ``card_id`` for ``job`` (opening fee + first load, USD):
-    counted against today's cap like a top-up.
-
-    ADR-079: ``reused`` = the card was KEPT by an earlier order and ``amount`` only topped it back
-    up (no opening fee). That is still wallet money going onto a card, so it is recorded and
-    counted the same way - and because a kept card is taken back into use by one order after
-    another, that row is keyed per ORDER. An open is keyed per card (a card id is opened once, and
-    a retry of the same job must not record twice); keying a REUSE that way would have made every
-    reuse after the first collide with the open's row and record nothing at all, leaving the
-    top-up out of the daily cap and out of the audit trail."""
+    counted against today's cap like a top-up. Keyed per card: a retry records nothing twice."""
     assert job.supplier_id is not None
     if amount <= 0 or not await _record(
         db,
         tenant_id=job.tenant_id,
         supplier_id=job.supplier_id,
-        kind="reuse" if reused else "open",
+        kind="open",
         card_id=card_id,
         amount=amount,
-        key=f"reuse:{card_id}:{job.id.hex}" if reused else f"open:{card_id}",
+        key=f"open:{card_id}",
         job=job,
     ):
         return
     await audit(
         db,
         tenant_id=job.tenant_id,
-        action="procurement.card_reused" if reused else "procurement.card_opened",
+        action="procurement.card_opened",
         target=f"procurement_job:{job.id}",
         after={"card_id": card_id, "amount": str(amount), "currency": "USD"},
         detail={"order_id": str(job.order_id)},

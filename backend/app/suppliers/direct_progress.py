@@ -168,8 +168,12 @@ _PROFILE_WORDS = ("支付资料", "账单档案", "付款资料", "payments prof
 BUYER_FIXES = frozenset({"payments_profile", "payment_method", "session"})
 # ... and those that say nothing against the card: it is kept for the next attempt
 CARD_INNOCENT = frozenset({"payments_profile", "session", "account_flagged"})
+# a supplier's order that stands still until the buyer signs in again (ADR-096): nothing is ordered
+# anew, the same order goes on with the fresh sign-in
+SESSION_NEEDED = "session_refresh_required"
 BUYER_ATTEMPTS = 2  # new attempts one order's buyer may start; staff can add more
 NEW_ATTEMPT = "new_attempt"  # timeline event that separates the attempts
+SWITCHED = "precharge_failover"  # ... and the one that separates two suppliers
 
 
 def vendor_problem(code: Any, msg: Any = None) -> str | None:
@@ -198,7 +202,7 @@ def _last_failure(doc: Mapping[str, Any]) -> tuple[Any, Any]:
     if not isinstance(events, list):
         return None, None
     for e in reversed(events):
-        if isinstance(e, Mapping) and e.get("code") == NEW_ATTEMPT:
+        if isinstance(e, Mapping) and e.get("code") in (NEW_ATTEMPT, SWITCHED):
             break  # what failed before belongs to an attempt that is over
         if isinstance(e, Mapping) and e.get("cat") == "failed" and (e.get("code") or e.get("msg")):
             return e.get("code"), e.get("msg")
@@ -214,6 +218,11 @@ def _attention_reason(error_code: str | None) -> str:
         if any(k in c for k in ("session", "credential", "account", "email", NEW_ATTEMPT))
         else "review"
     )
+
+
+def about_account(error_code: str | None) -> bool:
+    """A refusal that only the buyer can clear: the sign-in, the account or an unpaid renewal."""
+    return _attention_reason(error_code) in ("account", "renewal_unpaid")
 
 
 def map_progress(
@@ -524,6 +533,27 @@ def new_attempt(
     return out
 
 
+def continued(doc: Mapping[str, Any] | None, *, ref: str, by: str, now: datetime) -> dict[str, Any]:
+    """The same supplier order goes on with a fresh sign-in."""
+    n = len(attempts(doc)) + 1
+    out, _ = record(
+        dict(doc or {}),
+        {"events": [{"tid": f"signin-{n}-{ref}"[:64], "cat": NEW_ATTEMPT, "code": NEW_ATTEMPT,
+                     "msg": f"order {ref} goes on with a fresh sign-in ({by})"}]},
+        "engine",
+        now,
+    )  # fmt: skip
+    out["attempts"] = [*attempts(doc), {"ref": ref, "card": None, "avoid": False, "by": by}]
+    return out
+
+
+def restart(doc: Mapping[str, Any] | None) -> dict[str, Any]:
+    """Another supplier takes over: the steps the buyer sees start again, the timeline stays."""
+    out = {k: v for k, v in (doc or {}).items() if k not in ("v", "raw")}
+    out["reached"] = {k: v for k, v in (out.get("reached") or {}).items() if k == "paid"}
+    return out
+
+
 def avoided_cards(doc: Mapping[str, Any] | None) -> frozenset[str]:
     return frozenset(str(a["card"]) for a in attempts(doc) if a.get("avoid") and a.get("card"))
 
@@ -567,6 +597,9 @@ def buyer_may_retry(job: Any, *, auto_card: bool = True) -> bool:
         return False
     if never_sent(job):
         return True
+    started = sum(a.get("by") == "buyer" for a in attempts(doc))
+    if job.state == "needs_manual" and job.upstream_ref and job.error_code == SESSION_NEEDED:
+        return started < BUYER_ATTEMPTS
     why = last_problem(doc)
     return (
         job.state == "needs_manual"
@@ -574,7 +607,7 @@ def buyer_may_retry(job: Any, *, auto_card: bool = True) -> bool:
         and failed_uncharged(job.error_code, job.upstream_status)
         and why in BUYER_FIXES
         and (auto_card or why in CARD_INNOCENT)
-        and sum(a.get("by") == "buyer" for a in attempts(doc)) < BUYER_ATTEMPTS
+        and started < BUYER_ATTEMPTS
     )
 
 

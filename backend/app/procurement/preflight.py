@@ -18,20 +18,21 @@ import uuid
 from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import select
 
 from app.core.db import tenant_session
 from app.models import SupplierAccount, SupplierOffer, Tenant
 from app.procurement import service
 from app.procurement.context import ProcurementContext
 from app.suppliers.base import OfferSpec, SupplierError
-from app.suppliers.direct_credential import TELEGRAM, CredentialError, validate_credential
+from app.suppliers.direct_credential import CredentialError, validate_credential
 from app.suppliers.registry import SupplierConfigError
 
 log = logging.getLogger("app.procurement.preflight")
 
 AAD_PREFIX = "preflight:"
 RECHECK_AFTER_S = 1.0
+CHECKERS = ("zovocard", "avanfinity")  # in the order they are asked
 BLOCK_REASONS = frozenset(
     {
         "session_invalid", "plan_active", "purchase_not_yet", "account_blocked",
@@ -65,22 +66,22 @@ class Outcome:
         }
 
 
-async def _source(
+async def _sources(
     ctx: ProcurementContext,
     tenant_id: uuid.UUID,
     product_id: uuid.UUID,
     variant_id: uuid.UUID | None,
-) -> tuple[service.SupplierRef, dict[str, Any]] | None:
-    """The target's primary enabled direct source on an enabled supplier that can check an account:
-    ZovoCard, or Avanfinity for a Telegram gift (ADR-091). Platform tenant only (a reseller never
-    sells direct)."""
+) -> list[tuple[service.SupplierRef, dict[str, Any]]]:
+    """The target's enabled direct sources at suppliers that can check an account: ZovoCard first
+    (it also knows plan upgrades), then Avanfinity (ADR-091, ADR-096); the next one is asked only
+    when the one before gives no answer. Platform tenant only (a reseller never sells direct)."""
     async with tenant_session(ctx.maker, tenant_id) as db:
         match = (
             SupplierOffer.variant_id == variant_id
             if variant_id is not None
             else SupplierOffer.variant_id.is_(None)
         )
-        row = (
+        rows = (
             await db.execute(
                 select(SupplierOffer.params, SupplierAccount)
                 .join(SupplierAccount, SupplierAccount.id == SupplierOffer.supplier_id)
@@ -91,27 +92,23 @@ async def _source(
                     SupplierOffer.enabled.is_(True),
                     SupplierOffer.kind == "direct",
                     SupplierAccount.enabled.is_(True),
-                    or_(
-                        SupplierAccount.adapter == "zovocard",
-                        and_(
-                            SupplierAccount.adapter == "avanfinity",
-                            SupplierOffer.params["product"].astext == TELEGRAM,
-                        ),
-                    ),
+                    SupplierAccount.adapter.in_(CHECKERS),
                     # a real buyer's session never goes to a sandbox in production (S-L1)
                     *((SupplierAccount.env != "sandbox",) if ctx.settings.env == "prod" else ()),
                 )
                 .order_by(SupplierOffer.priority, SupplierOffer.created_at)
-                .limit(1)
+                .limit(10)
             )
-        ).first()
+        ).all()
         kind = await db.scalar(select(Tenant.kind).where(Tenant.id == tenant_id))
-        if row is None or kind != service.PLATFORM:
-            return None
-        params, s = row
-        # primitives BEFORE the session ends: a rollback expires every ORM attribute
-        ref = service.SupplierRef(s.id, s.tenant_id, s.code, s.adapter, s.env, s.health)
-        return ref, dict(params or {})
+        if kind != service.PLATFORM:
+            return []
+        out: dict[str, tuple[service.SupplierRef, dict[str, Any]]] = {}
+        for params, s in rows:
+            # primitives BEFORE the session ends: a rollback expires every ORM attribute
+            ref = service.SupplierRef(s.id, s.tenant_id, s.code, s.adapter, s.env, s.health)
+            out.setdefault(s.adapter, (ref, dict(params or {})))
+        return [out[a] for a in CHECKERS if a in out]
 
 
 async def _ask_vendor(
@@ -170,10 +167,10 @@ async def run(
 ) -> Outcome:
     """Open, check, forget. Never raises for a vendor, network or vault failure."""
     started = time.monotonic()
-    found = await _source(ctx, tenant_id, product_id, variant_id)
-    if found is None:
+    sources = await _sources(ctx, tenant_id, product_id, variant_id)
+    if not sources:
         return Outcome("unavailable", "no_source")
-    ref, params = found
+    ref, params = sources[0]
     if ctx.cred_opener is None:
         return Outcome("unavailable", "not_configured")
     credential: str | None = None
@@ -190,6 +187,14 @@ async def run(
         except CredentialError:
             return Outcome("blocked", "session_invalid")
         out = await _ask_vendor(ctx, ref, params, credential)
+        if out.status == "unavailable" and len(sources) > 1:
+            second = await _ask_vendor(ctx, *sources[1], credential)
+            log.info(
+                "preflight first=%s/%s second=%s/%s",
+                out.reason, out.detail, second.status, second.reason,
+            )  # fmt: skip
+            if second.status != "unavailable":
+                out, (ref, params) = second, sources[1]
         if out.status == "blocked" and out.reason == "session_invalid":
             # issue #210: whether the vendor's "session invalid" is always final is not known. One
             # repeat costs a read and lets a momentary refusal pass; the log line tells which it is

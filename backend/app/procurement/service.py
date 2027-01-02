@@ -162,9 +162,15 @@ async def record_health(
         await db.commit()
 
 
-async def record_points(ctx: ProcurementContext, ref: SupplierRef, points: int) -> None:
+async def record_points(
+    ctx: ProcurementContext,
+    ref: SupplierRef,
+    points: int,
+    last_order: tuple[int, datetime] | None = None,
+) -> None:
     """zzshu: keep the last points reading (and its UTC time) in ``suppliers.settings`` so the
-    console shows it and the staff alert can tell a fresh reading from a stale one."""
+    console shows it and the staff alert can tell a fresh reading from a stale one. ``last_order``:
+    what the newest finished order cost in points, and when (``routing.promotion`` reads it)."""
     now = datetime.now(timezone.utc)
     async with tenant_session(ctx.maker, ref.tenant_id) as db:
         cur = await db.scalar(
@@ -173,6 +179,8 @@ async def record_points(ctx: ProcurementContext, ref: SupplierRef, points: int) 
             )
         )
         new = {**(cur or {}), "points": int(points), "points_at": now.isoformat()}
+        if last_order is not None:
+            new |= {"order_points": last_order[0], "order_points_at": last_order[1].isoformat()}
         await db.execute(
             update(SupplierAccount)
             .where(SupplierAccount.tenant_id == ref.tenant_id, SupplierAccount.id == ref.id)

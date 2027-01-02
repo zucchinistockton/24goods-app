@@ -35,7 +35,6 @@ class ProcurementContext:
     supplier_factory: Callable[[Any], Any] | None = None
     # monotonic time of the last credential sweep (None = never)
     cred_swept_at: float | None = None
-    held_swept_at: float | None = None  # ADR-066: last frozen-card pass (monotonic)
     reuse_swept_at: float | None = None  # owner 2026-12-16: last card reuse pass (monotonic)
     # engine: one supplier instance per (adapter, code, env), closed on shutdown
     suppliers: dict[tuple[str, str, str], Any] = field(default_factory=dict)

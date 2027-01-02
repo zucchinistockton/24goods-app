@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from datetime import datetime, time, timezone
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, StrictBool
@@ -121,7 +121,8 @@ class FundingIn(BaseModel):
     zzshu_card_issuers: list[str] | None = Field(default=None, max_length=fs.MAX_ISSUERS)
     vmcardio_bin_priority: list[str] | None = Field(default=None, max_length=fs.MAX_BINS)
     vmcardio_reserve_slots: int | None = Field(default=None, ge=0, le=100)
-    zzshu_card_hold_days: int | None = Field(default=None, ge=0, le=90)
+    zzshu_first: Literal["off", "on", "auto"] | None = None
+    zzshu_first_until: str | None = Field(default=None, max_length=10)
     bin_priority_by_product: dict[str, list[str]] | None = Field(
         default=None, max_length=len(fs.PRODUCT_BIN_KEYS)
     )

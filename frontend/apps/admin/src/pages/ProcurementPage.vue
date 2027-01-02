@@ -29,6 +29,7 @@ import PricingPanel from '../components/PricingPanel.vue'
 import RegionsPanel from '../components/RegionsPanel.vue'
 import CardsPanel from '../components/CardsPanel.vue'
 import FundingPanel from '../components/FundingPanel.vue'
+import ZzshuPanel from '../components/ZzshuPanel.vue'
 import RedeemPanel from '../components/RedeemPanel.vue'
 import { createSuppliersApi, type AdminSupplier } from '../api-suppliers'
 import { usePaged } from '../composables/usePaged'
@@ -42,7 +43,7 @@ const auth = useAuthStore()
 const { t, te, locale } = useI18n()
 const route = useRoute()
 
-const tab = ref<'jobs' | 'sources' | 'cost' | 'pricing' | 'regions' | 'cards' | 'redeem'>('jobs')
+const tab = ref<'jobs' | 'sources' | 'cost' | 'pricing' | 'regions' | 'cards' | 'zzshu' | 'redeem'>('jobs')
 // decline-rate warning badge on the Cards tab (80 % of a vendor threshold); staff can read it
 const riskLevel = ref<'ok' | 'warning' | 'critical'>('ok')
 const when = (v: string | null | undefined) => (v ? formatDateTime(v, locale.value) : '—')
@@ -663,6 +664,9 @@ onMounted(() => {
         </template>
         <FundingPanel />
         <CardsPanel @risk="(l) => (riskLevel = l)" />
+      </el-tab-pane>
+      <el-tab-pane name="zzshu" :label="t('zzshu.title')" lazy>
+        <ZzshuPanel />
       </el-tab-pane>
       <el-tab-pane v-if="auth.isAdmin" name="pricing" :label="t('procurement.tab.pricing')" lazy>
         <PricingPanel />

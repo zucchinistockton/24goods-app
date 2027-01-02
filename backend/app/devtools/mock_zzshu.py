@@ -48,6 +48,10 @@ class MockZzshu:
     lookup: str = "eligible"
     lookup_delay_s: float = 0.0
     lookups: int = 0
+    # ADR-096: points one finished order costs (0 = promotion); card key -> points on it
+    cost: int = 1
+    card_keys: dict[str, int] = field(default_factory=dict)
+    recharge_lost: bool = False
     # every reply carries this e-mail, like the real one: the adapter must never keep it
     lookup_email: str = "lookup.person@example.com"
 
@@ -77,6 +81,10 @@ def create_mock_zzshu(state: MockZzshu | None = None) -> Starlette:
             return create_order(body)
         if path == "/orders/status" and request.method == "POST":
             return order_status(body)
+        if path == "/orders/history" and request.method == "POST":
+            return order_history(body)
+        if path == "/credits/recharge" and request.method == "POST":
+            return recharge(body)
         if path == "/tools/subscription-lookup" and request.method == "POST":
             return await subscription_lookup(body)
         return err(404, 40400, "not found")
@@ -166,6 +174,41 @@ def create_mock_zzshu(state: MockZzshu | None = None) -> Starlette:
                 },
             )
         )
+
+    def order_history(body: dict[str, Any]) -> JSONResponse:
+        page, size = int(body.get("page", 1)), int(body.get("page_size", 20))
+        rows = [
+            {
+                "task_no": o["order_no"],
+                "plan_type": o["plan_type"],
+                "status": mock.final if o["polls"] > mock.polls_before_final else "processing",
+                "channel": "api",
+                "cdk_cost": mock.cost if mock.final == "success" else 0,
+                "email": o["email"],  # in full, like the real one: the adapter must drop it
+                "card": "**** **** **** " + str(o["card"]["cardNumber"])[-4:],
+                "created_at": "2027-01-02 12:00:00",
+                "result_message": "ok",
+            }
+            for o in reversed(mock.orders.values())
+        ]
+        part = rows[(page - 1) * size : page * size]
+        return JSONResponse(
+            _env(0, {"items": part, "total": len(rows), "page": page, "page_size": size,
+                     "remaining": mock.points, "max_uses": 15, "used_count": 9})
+        )  # fmt: skip
+
+    def recharge(body: dict[str, Any]) -> JSONResponse:
+        code = str(body.get("cdkCode"))
+        if not mock.card_keys.get(code):
+            return err(400, 40020, "no such card key")
+        moved = mock.card_keys.pop(code)
+        mock.points += moved
+        if mock.recharge_lost:
+            return JSONResponse({}, status_code=504)
+        return JSONResponse(
+            _env(0, {"points": moved, "api_code": OK_KEY, "cdk_code": code,
+                     "api_remaining": mock.points})
+        )  # fmt: skip
 
     async def subscription_lookup(body: dict[str, Any]) -> JSONResponse:
         tok = body.get("token")

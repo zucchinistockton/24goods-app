@@ -317,8 +317,13 @@ def _title(i18n: Any) -> str:
     return ""
 
 
-def _source(offer: SupplierOffer | None, st: dict[str, Any], cost_minor: int | None,
-            currency: str) -> tuple[cm.Source, str | None]:  # fmt: skip
+def _source(
+    offer: SupplierOffer | None,
+    st: dict[str, Any],
+    cost_minor: int | None,
+    currency: str,
+    supplier: str | None = None,
+) -> tuple[cm.Source, str | None]:
     """The estimate's input for one offer (or the product's manual cost when it has no offer)
     and the reason its supplier price is unknown, if it is."""
     if offer is None:
@@ -334,7 +339,9 @@ def _source(offer: SupplierOffer | None, st: dict[str, Any], cost_minor: int | N
         per = cm.rate_for(st, offer.currency)
         usd = Decimal(offer.cost_estimate) / per if per else None
     switch = offer.kind == "direct" and p.get("vendor_switch") is True
-    if direct == TELEGRAM:  # ADR-091: the cost contains every fee; none of ZovoCard's apply
+    # ADR-091, ADR-096: Avanfinity's price contains every fee; none of ZovoCard's apply. (The code
+    # of a supplier with credentials starts with its adapter's name: ``supplier_code_problem``.)
+    if direct and (direct == TELEGRAM or (supplier or "").startswith("avanfinity")):
         return cm.Source("cdk", usd), (None if usd is not None else "supplier_price")
     src = cm.Source(offer.kind, usd, direct if direct in cm.DIRECT_PRODUCTS else None, tier, switch)
     return src, (None if usd is not None else "supplier_price")
@@ -352,7 +359,7 @@ def _row(
     cur = p.currency
     per = cm.rate_for(st, cur)
     price_usd = cm.usd_from_minor(price_minor, per)
-    src, _why = _source(offer, st, p.cost_minor, cur)
+    src, _why = _source(offer, st, p.cost_minor, cur, supplier_code)
     est = cm.estimate(st, src, price_usd, channel_rate)
     margin = cm.target_margin(st, p.id, v.id if v else None)
     markup = cm.target_markup(st, p.id, v.id if v else None)

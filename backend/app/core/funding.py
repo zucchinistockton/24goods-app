@@ -11,9 +11,10 @@ wallet level below which staff get a Telegram alert. 2026-11-25: ``upgrade_pay_d
 ADR-055 (owner 2026-11-25): ``zzshu_card_issuers`` (ordered supplier codes that may open the
 dedicated card of a zzshu order; ZovoCard first, vmcardio only when ZovoCard opened nothing),
 ``vmcardio_bin_priority`` and ``vmcardio_reserve_slots`` (skip a vmcardio product whose open slots
-are at or below this). ADR-066 (owner 2026-12-11) / ADR-079 (owner 2026-12-18):
-``zzshu_card_hold_days`` (a finished dedicated card is frozen and RESTS this many days before the
-next order may take it back into use; 0 = at once). It is never deleted. Owner 2026-12-16 (#172):
+are at or below this). ADR-096 (owner 2027-01-02): ``zzshu_first`` puts card.zzshu.pro ahead of
+the other ChatGPT sources while it runs a promotion (``off`` | ``on``, until the end of
+``zzshu_first_until`` in UTC when that is set | ``auto`` = while its last finished order cost no
+points). Owner 2026-12-16 (#172):
 ``bin_priority_by_product`` (a product's own BIN order, ahead of everything else for it) and
 ``card_reuse_after_days`` (a capped card nothing charged for this long is reset; 0 = never).
 """
@@ -22,6 +23,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -34,8 +36,7 @@ MAX_ISSUERS = 4
 _CODE_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
 DEFAULT_VM_BINS = ("537872", "537882", "532604", "555659")
 VM_RESERVE = (1, 0, 100)  # default, minimum, maximum
-# ADR-066 (owner 2026-12-11): a finished zzshu dedicated card is frozen, deleted after N days
-HOLD_DAYS = (7, 0, 90)  # default, minimum, maximum (0 = reusable at once, ADR-079)
+ZZSHU_FIRST = ("off", "on", "auto")  # ADR-096
 # owner 2026-12-16 (#172): a card at its per-card use cap (the vendor's light_max_uses, kept low
 # against Stripe disputes) is reset once nothing has charged it for this many days (0 = never)
 REUSE_DAYS = (40, 0, 365)
@@ -82,7 +83,8 @@ def defaults() -> dict[str, Any]:
         "zzshu_card_issuers": list(DEFAULT_ISSUERS),
         "vmcardio_bin_priority": list(DEFAULT_VM_BINS),
         "vmcardio_reserve_slots": VM_RESERVE[0],
-        "zzshu_card_hold_days": HOLD_DAYS[0],
+        "zzshu_first": ZZSHU_FIRST[0],
+        "zzshu_first_until": "",
         "bin_priority_by_product": {k: list(v) for k, v in DEFAULT_PRODUCT_BINS.items()},
         "card_reuse_after_days": REUSE_DAYS[0],
     }
@@ -144,16 +146,20 @@ def _reserve_slots(v: Any) -> int:
     return n
 
 
-def _hold_days(v: Any) -> int:
-    if isinstance(v, bool) or not isinstance(v, int | str):
-        raise ValueError("zzshu_card_hold_days")
+def _first_mode(v: Any) -> str:
+    if v not in ZZSHU_FIRST:
+        raise ValueError("zzshu_first")
+    return str(v)
+
+
+def _first_until(v: Any) -> str:
+    """The last day (UTC) of a promotion, ``YYYY-MM-DD``; empty = until it is switched off."""
+    if v in (None, ""):
+        return ""
     try:
-        n = int(str(v))
+        return date.fromisoformat(str(v)).isoformat()
     except ValueError:
-        raise ValueError("zzshu_card_hold_days") from None
-    if not HOLD_DAYS[1] <= n <= HOLD_DAYS[2]:
-        raise ValueError("zzshu_card_hold_days")
-    return n
+        raise ValueError("zzshu_first_until") from None
 
 
 def _bins(v: Any, key: str = "bin_priority") -> list[str]:
@@ -219,8 +225,10 @@ def validate(patch: Mapping[str, Any], current: Mapping[str, Any] | None = None)
             out[key] = _issuers(v)
         elif key == "vmcardio_reserve_slots":
             out[key] = _reserve_slots(v)
-        elif key == "zzshu_card_hold_days":
-            out[key] = _hold_days(v)
+        elif key == "zzshu_first":
+            out[key] = _first_mode(v)
+        elif key == "zzshu_first_until":
+            out[key] = _first_until(v)
         else:
             raise ValueError(key)
     return out
@@ -252,7 +260,8 @@ def normalize(raw: Mapping[str, Any] | None) -> dict[str, Any]:
     for key, fn in (
         ("zzshu_card_issuers", _issuers),
         ("vmcardio_reserve_slots", _reserve_slots),
-        ("zzshu_card_hold_days", _hold_days),
+        ("zzshu_first", _first_mode),
+        ("zzshu_first_until", _first_until),
         ("vmcardio_bin_priority", lambda v: _bins(v, "vmcardio_bin_priority")),
         ("bin_priority_by_product", _product_bins),
         ("card_reuse_after_days", _reuse_days),

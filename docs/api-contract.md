@@ -713,6 +713,16 @@ Internal (procurement only, token): `POST /internal/redeem/cdk-status {tenant_id
 - Admin product create/patch: `preorder: {min_days 0-60, max_days 1-60, ends_at?, note?: {en, zh-CN}} | null`
   (manual products only: `preorder_manual_only`; bad window: `preorder_invalid`).
 
+### ZZSHU account (ADR-096)
+
+`GET /api/v1/admin/procurement/zzshu?page=1` (platform staff) -> `{points, used, max_uses, key, total, page, page_size, orders: [{no, plan, status, points, card, at, message}], last_cost, last_cost_at}`.
+`key` is masked, `card` are four digits, `at` is the supplier's own time (Beijing); no e-mail address. 404 without a zzshu supplier, 503 `supplier_unavailable`.
+
+`POST /api/v1/admin/procurement/zzshu/recharge {code}` (platform admin, session only, confirmed; 10 per hour) -> `{added, points}`. 409 `recharge_refused` (wrong, used up or busy: nothing moved),
+409 `recharge_unclear` (no answer: compare the points first). Audit `procurement.zzshu_recharge` with the last four characters of the card key.
+
+Funding settings: `zzshu_first` (`off` | `on` | `auto`), `zzshu_first_until` (`YYYY-MM-DD` in UTC or empty); `zzshu_card_hold_days` is gone.
+
 ## Card funding and the charge check (ADR-048, 2026-11-19)
 
 All amounts are USD decimal strings. No card number is ever returned: a card is its vendor id.

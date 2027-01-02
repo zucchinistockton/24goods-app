@@ -193,18 +193,10 @@ class Result:
     # ``failed_precharge`` with its fee and funding hold released or none): ADR-054 lets the job
     # go to the standby source
     precharge_clean: bool = False
-    card_returned: bool = True  # card_leftover went back by a refund (False: deleted with it)
-    card_swept: bool = False  # the card was refunded and finished (frozen, or deleted)
-    # ADR-066: the card was refunded and FROZEN instead of deleted (a late refund still lands on
-    # it); ADR-079: the engine marks it reusable after ``zzshu_card_hold_days``, never deletes it
-    card_frozen: bool = False
-    # ADR-079: the dedicated card of this order is a KEPT card taken back into use, so no opening
-    # fee was paid; ``card_opened`` then carries only what the top-up moved from the wallet
-    card_reused: bool = False
-    # ADR-079: kept cards this pass UNFROZE and then could not use, and could not freeze again -
-    # live cards with money on them that no job row names. The engine warns staff about each
-    # (security review of #197); the order itself goes on with another card.
-    cards_abandoned: tuple[str, ...] = ()
+    card_returned: bool = True  # card_leftover went back by a refund
+    card_swept: bool = False  # the card was refunded and is finished (frozen, or gone)
+    points_cost: int | None = None  # zzshu: the points this finished order was charged (ADR-096)
+    card_frozen: bool = False  # the card was refunded and FROZEN; it is never used again (ADR-096)
     # direct submit: the vendor refused BEFORE an order existed AND the lookup by client request id
     # verified that none exists (the only case in which a new attempt key is allowed)
     no_order_verified: bool = False
@@ -295,11 +287,10 @@ class FundingPolicy:
 
 class Leftover(Decimal):
     """What a finished dedicated card still held. ``refunded`` is True only when the issuer's
-    refund call moved it back to the wallet; otherwise the card was deleted WITH the balance
-    (the vendor returns it to the account) and the audit must not say "returned"."""
+    refund call moved it back to the wallet; otherwise the audit must not say "returned"."""
 
     refunded: bool = True
-    frozen: bool = False  # ADR-066: the card was frozen (kept, refuses charges), not deleted
+    frozen: bool = False  # the card refuses charges from now on (False: gone at the issuer)
 
 
 @dataclass
@@ -389,14 +380,9 @@ class JobSpec:
     # ADR-066: a console read of the supplier order (``direct_order_state``): report only, never
     # finish (refund / freeze / delete) the dedicated card, which the engine records on the job
     read_only: bool = False
-    # ADR-066 / ADR-079 (zzshu query): the funding setting ``zzshu_card_hold_days`` - how long the
-    # frozen dedicated card rests before the next order may take it back (0 = at once). The card is
-    # refunded and FROZEN whatever this says; it is never deleted. ``None`` = not read this step.
-    card_hold_days: int | None = None
-    # ADR-079 (zzshu submit): ids of KEPT frozen dedicated cards this job may take back into use
-    # instead of paying to open a new one, oldest rest first. The engine has already checked that
-    # nothing of ours is in flight on them; the adapter checks the card itself at the issuer.
-    reusable_cards: tuple[str, ...] = ()
+    # ADR-096 (a supplier that picks one of our cards by itself): ids it must not take - cards that
+    # belong to another product of the shop, and the ones that already failed this order
+    avoid_cards: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not IDEMPOTENCY_KEY_RE.fullmatch(self.idempotency_key):

@@ -3,16 +3,16 @@
 How a zzshu order differs from a ZovoCard one:
 
 * zzshu is paid with a bank card WE hand over per order (``POST /orders/direct`` takes the number,
-  expiry, CVV and the buyer's session). The order gets a dedicated ZovoCard card loaded with
-  ``offer cost x (1 + margin)``: a card KEPT from an earlier order is taken back into use when one
-  is available (ADR-079 - opening a card costs the issuer's fee), otherwise a new one is opened.
-  When the order is over (success or failure) the leftover goes back to the wallet and the card is
-  FROZEN, never deleted; after its rest it is a candidate again. The number / expiry / CVV are read
-  from ``GET /cards/{id}`` right before the one POST, held in memory only and dropped; the buyer's
-  session likewise. Neither is ever stored, logged, audited, put into an exception or returned.
+  expiry, CVV and the buyer's session). Every order gets a NEW dedicated card loaded with
+  ``offer cost x (1 + margin)``. When the order is over (success or failure) the leftover goes back
+  to the wallet and the card is FROZEN: never deleted, never used for a second order (ADR-096). The
+  number / expiry / CVV are read from ``GET /cards/{id}`` right before the one POST, held in memory
+  only and dropped; the buyer's session likewise. Neither is ever stored, logged, audited, put into
+  an exception or returned.
 * zzshu has NO idempotency key. The create is sent at most once per job: a create whose answer is
   lost is AMBIGUOUS and goes to staff (they can look at the zzshu history), never resent.
-* A zzshu failure is NOT followed by another source (the card may have been charged): staff decide.
+* A zzshu failure is followed by another source only when the order's own card proves that nothing
+  was charged (the issuer lists no payment on it); otherwise staff decide.
 
 The reference of an order is zzshu's ``card_key`` (staff only); the buyer sees ``order_no``.
 """
@@ -35,7 +35,6 @@ from app.suppliers.base import (
     Availability,
     Balance,
     Capability,
-    FundingPolicy,
     HalfCheck,
     JobSpec,
     Money,
@@ -64,7 +63,6 @@ PLAN_TYPES: dict[str, str] = {
 REGIONS: tuple[str, ...] = ("PH", "US", "EG", "CL")  # JP is not offered by zzshu
 POINTS_TTL_S = 60.0
 STATUS_RECHECK_S = 2.5  # docs: confirm a first ``failed`` after 2-3 s
-MAX_REUSE_TRIES = 3  # ADR-079: kept cards tried before opening a new one
 _REF_RE = re.compile(r"^[A-Za-z0-9._:-]{1,100}$")
 _NO_RE = re.compile(r"[^A-Za-z0-9_-]")
 # zzshu status -> the vocabulary of ``direct_progress`` (buyer steps, staff timeline)
@@ -168,6 +166,68 @@ class ZzshuSupplier:
             )
         self._points_hit = (time.monotonic(), pts)
         return pts
+
+    async def history(self, page: int = 1, size: int = 20) -> History:
+        """``POST /orders/history``: our own orders, newest first, and the account's points. Each
+        row names the buyer's full e-mail, which is dropped here. Raises ``SupplierError``."""
+        resp = await self.client.request(
+            "POST", "/orders/history", json_body={"page": page, "page_size": size}
+        )
+        data = resp.data if isinstance(resp.data, Mapping) else None
+        items = data.get("items") if data is not None else None
+        if data is None or not isinstance(items, list):
+            raise SupplierError(
+                "unreadable history", outcome=Outcome.RETRYABLE, error_code="history_unreadable"
+            )
+        rows = tuple(
+            HistoryRow(
+                no=_NO_RE.sub("", str(r.get("task_no") or ""))[:40],
+                plan=_word(r.get("plan_type")),
+                status=_word(r.get("status")),
+                points=_int(r.get("cdk_cost")),
+                card=_last4(r.get("card")),
+                at=_stamp(r.get("created_at")),
+                message=progress.clean_message(r.get("result_message"), 120),
+            )
+            for r in items[:size]
+            if isinstance(r, Mapping)
+        )
+        out = History(
+            rows,
+            total=_int(data.get("total")) or len(rows),
+            remaining=_int(data.get("remaining")),
+            max_uses=_int(data.get("max_uses")),
+            used=_int(data.get("used_count")),
+        )
+        del data, resp, items
+        return out
+
+    async def recharge(self, code: str) -> Recharged:
+        """``POST /credits/recharge``: move every point left on the card key ``code`` into OUR API
+        key (the key itself stays the same). ``code`` is worth money: it is used for this one call
+        and never logged or returned. A lost answer is AMBIGUOUS: compare the points."""
+        resp = await self.client.request(
+            "POST", "/credits/recharge", json_body={"cdkCode": code}, creates=True
+        )
+        self._points_hit = None
+        data = resp.data if isinstance(resp.data, Mapping) else {}
+        return Recharged(_int(data.get("points")), _int(data.get("api_remaining")))
+
+    async def _order_cost(self, order_no: str | None) -> int | None:
+        """What the order that just finished was charged in points. 0 = a promotion is running."""
+        try:
+            rows = (await self.history(1, 5)).rows
+        except SupplierError:
+            return None
+        done = [r for r in rows if r.status == "success"]
+        own = [r for r in done if order_no and r.no == order_no]
+        return (own or done)[0].points if done else None
+
+    @property
+    def key_mask(self) -> str:
+        """Enough of our API key to recognise it at the vendor, never enough to use it."""
+        key = self.client.config.api_key
+        return f"{key[:4]}…{key[-4:]}" if len(key) >= 16 else "…"
 
     async def probe(self) -> ProbeReport:
         now = datetime.now(timezone.utc)
@@ -288,25 +348,14 @@ class ZzshuSupplier:
         last4: str | None = None
         loaded: Decimal | None = None
         opened: tuple[str, Decimal] | None = None
-        reused = False
-        abandoned: tuple[str, ...] = ()
         if card_id is None:  # a retry reuses the card it opened (the engine hands its id back)
-            # ADR-079: a card kept from an earlier order first - opening one costs the issuer's
-            # fee. The engine lists the candidates (kept, rested, nothing in flight on them); the
-            # funding adapter checks each at the vendor and unfreezes the first that still works.
-            dc = await self._kept_card(job, need, pol)
-            # a candidate we unfroze, could not use and could not freeze again is live with money
-            # on it and belongs to no order: it goes out with this result so staff hear about it
-            abandoned = self._abandoned_cards()
-            if dc is None:
-                try:
-                    dc = await self.funding.open_dedicated_card(
-                        need, pol, f"zzopen:{job.job_id}", job.card_open
-                    )
-                except SupplierError as exc:
-                    return replace(_refused(exc), cards_abandoned=abandoned)
+            try:
+                dc = await self.funding.open_dedicated_card(
+                    need, pol, f"zzopen:{job.job_id}", job.card_open
+                )
+            except SupplierError as exc:
+                return _refused(exc)
             card_id, last4, loaded, opened = dc.id, dc.last4, dc.loaded, (dc.id, dc.spent)
-            reused = dc.reused
 
         def out(outcome: Outcome, code: str | None = None, **kw: Any) -> Result:
             return Result(
@@ -316,8 +365,6 @@ class ZzshuSupplier:
                 card_last4=last4,
                 card_loaded=loaded,
                 card_opened=opened,
-                card_reused=reused,
-                cards_abandoned=abandoned,
                 **kw,
             )
 
@@ -376,8 +423,7 @@ class ZzshuSupplier:
         self, out: Any, code: str, card_id: str, key: str, *, supplier_stop: bool = False
     ) -> Result:
         """A definite refusal of the create: what is on the card goes back to the wallet and the
-        card is FROZEN, staff decide. ADR-079: it is kept, not deleted - nothing was ever charged
-        on it, so it is the cheapest card the next order can have."""
+        card is FROZEN."""
         leftover = await self.funding.finish_dedicated_card(card_id, key=key)
         res: Result = out(
             Outcome.FATAL,
@@ -388,53 +434,6 @@ class ZzshuSupplier:
             card_frozen=getattr(leftover, "frozen", False),
         )
         return replace(res, supplier_stop=True) if supplier_stop else res
-
-    async def _kept_card(self, job: JobSpec, need: Decimal, pol: FundingPolicy) -> Any | None:
-        """ADR-079: the first of the engine's kept-card candidates the vendor still lets us use,
-        unfrozen and topped up to ``need`` within ``pol`` (a reuse spends wallet money and answers
-        to the same caps as an open). ``None`` = none of them worked (or there were none): the
-        caller opens a new card. At most :data:`MAX_REUSE_TRIES` are tried, so a long list of dead
-        cards can never hold up an order."""
-        spec = zzshu_spec(job.offer)
-        tier = "pro20" if spec is not None and spec.plan_type == "pro20" else "light"
-        for card_id in job.reusable_cards[:MAX_REUSE_TRIES]:
-            try:
-                dc = await self.funding.reuse_dedicated_card(
-                    card_id, need, f"zzreuse:{job.job_id}", pol, tier=tier
-                )
-            except SupplierError as exc:
-                log.info("kept card unusable card=%s reason=%s", card_id, exc.reason)
-                continue
-            if dc is not None:
-                log.info("dedicated card reused card=%s job=%s", card_id, job.job_id)
-                return dc
-        return None
-
-    def _abandoned_cards(self) -> tuple[str, ...]:
-        """ADR-079: ids of kept cards a reuse attempt left live at the issuer (read once)."""
-        drain = getattr(self.funding, "take_abandoned", None)
-        return tuple(drain()) if drain is not None else ()
-
-    async def retire_held_card(self, card_id: str) -> tuple[str, Decimal] | None:
-        """ADR-079: the rest of a FROZEN dedicated card is over, so it becomes reusable. The card
-        is **not** deleted and nothing is moved: the refund already ran when the order ended, and
-        the vendor's minimum stays on it as the start of its next balance.
-
-        ``("kept", balance)`` = still ours, still frozen, reusable from now on; ``("gone", 0)`` =
-        the vendor no longer has it, so there is nothing to reuse and nothing to wait for;
-        ``("live", balance)`` = it is NOT frozen, so the freeze at the end of the order never took
-        and the card has been able to take charges all through its rest - the engine warns staff
-        about it instead of handing it to the next order (security review of #197);
-        ``None`` = unreadable, the engine keeps the rest and asks again. Engine sweeper only."""
-        state = await self.funding.dedicated_card_state(card_id)
-        if state is None:
-            return None
-        status, balance = state
-        if status == "DELETED":
-            return ("gone", Decimal(0))
-        if status not in ("FROZEN", "CANCELLED"):
-            return ("live", balance)
-        return ("kept", balance)
 
     async def query(self, job: JobSpec) -> Result:
         """Read the order by its ``card_key``. No key recorded = a create whose answer was lost:
@@ -469,7 +468,7 @@ class ZzshuSupplier:
         events: list[dict[str, Any]] = []
         if st.status == "failed":
             events.append(
-                {"id": f"zzshu-failed-{ref}"[:64], "category": "zzshu", "public_code": "failed",
+                {"id": f"zzshu-failed-{ref}"[:64], "category": "failed", "public_code": "failed",
                  "public_message": st.failure}
             )  # fmt: skip
         vendor = progress.vendor_view({"status": vstatus}, events)
@@ -481,10 +480,8 @@ class ZzshuSupplier:
         if job.read_only:  # ADR-066: the console only READS the order (``direct_order_state``)
             sweep: dict[str, Any] = {}
         else:
-            # ADR-066 / ADR-079: the order is over. Refund what is left, then FREEZE the card (it
-            # refuses later charges, and a late vendor refund still lands on it). It is never
-            # deleted: once its rest - ``card_hold_days``, 0 = at once - is over, the engine marks
-            # it reusable and the next order unfreezes it instead of paying to open a new one.
+            # the order is over: refund what is left, then FREEZE the card (it refuses later
+            # charges, and a late vendor refund still lands on it)
             leftover = (
                 await self.funding.finish_dedicated_card(card_id, key=job.job_id)
                 if card_id
@@ -501,10 +498,22 @@ class ZzshuSupplier:
             done = st.cancelled or spec.credits is not None
             detail = "completed" if done else "completed:renew_unconfirmed"
             text = "----".join((f"gpt/{spec.plan}", mask or "-", st.order_no or ref))
-            return Result(Outcome.OK, detail=detail, secrets=(text,), **common, **sweep)
-        if st.status == "failed":
+            points = None if job.read_only else await self._order_cost(st.order_no)
             return Result(
-                Outcome.FATAL, error_code="order_failed", detail="failed", **common, **sweep
+                Outcome.OK, detail=detail, secrets=(text,), points_cost=points, **common, **sweep
+            )
+        if st.status == "failed":
+            # read after the card was frozen: a payment that is not on it now cannot follow
+            clean = bool(card_id and sweep.get("card_frozen")) and await self.funding.never_charged(
+                card_id
+            )
+            return Result(
+                Outcome.FATAL,
+                error_code="order_failed_precharge" if clean else "order_failed",
+                detail="failed_precharge:released" if clean else "failed",
+                precharge_clean=clean,
+                **common,
+                **sweep,
             )
         # an unknown status is never success: keep reading (the engine's pending bound ends it)
         return Result(Outcome.ACCEPTED_PENDING, detail="running", **common)
@@ -539,6 +548,46 @@ class ZzshuSupplier:
 
     def verify_webhook(self, raw: bytes, headers: Mapping[str, str]) -> list[SupplierEvent]:
         raise WebhookRejected("zzshu has no webhooks")
+
+
+@dataclass(frozen=True)
+class HistoryRow:
+    no: str
+    plan: str | None
+    status: str | None
+    points: int | None
+    card: str | None  # last four digits
+    at: str | None
+    message: str | None
+
+
+@dataclass(frozen=True)
+class History:
+    rows: tuple[HistoryRow, ...]
+    total: int
+    remaining: int | None
+    max_uses: int | None
+    used: int | None
+
+
+@dataclass(frozen=True)
+class Recharged:
+    points: int | None  # moved by this recharge
+    remaining: int | None  # on our API key now
+
+
+def _word(v: Any) -> str | None:
+    return v.lower() if isinstance(v, str) and re.fullmatch(r"[A-Za-z0-9_-]{1,24}", v) else None
+
+
+def _last4(v: Any) -> str | None:
+    found = re.search(r"(\d{4})\s*$", v) if isinstance(v, str) else None
+    return found.group(1) if found else None
+
+
+def _stamp(v: Any) -> str | None:
+    ok = isinstance(v, str) and re.fullmatch(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d[0-9:.+Z-]{0,20}", v)
+    return v if ok else None
 
 
 @dataclass(frozen=True)

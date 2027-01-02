@@ -92,6 +92,40 @@ class AvanfinityClient:
         timeout: float | None = None,
     ) -> dict[str, Any]:
         """``data`` of the answer. ``charges``: an unknown result may have cost money."""
+        data = await self._data(
+            method,
+            path,
+            params=params,
+            body=body,
+            write=write,
+            charges=charges,
+            idem=idem,
+            timeout=timeout,
+        )
+        if not isinstance(data, dict):
+            unsure = Outcome.AMBIGUOUS if charges else Outcome.RETRYABLE
+            raise SmsError("bad answer", outcome=unsure, error_code="bad_response")
+        return data
+
+    async def rows(self, path: str, *, params: dict[str, str] | None = None) -> list[Any]:
+        """A read whose ``data`` is a list."""
+        data = await self._data("GET", path, params=params)
+        if not isinstance(data, list):
+            raise SmsError("bad answer", outcome=Outcome.RETRYABLE, error_code="bad_response")
+        return data
+
+    async def _data(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, str] | None = None,
+        body: dict[str, Any] | None = None,
+        write: bool = False,
+        charges: bool = False,
+        idem: str = "",
+        timeout: float | None = None,
+    ) -> Any:
         if write and self.cfg.env == "production" and not self.cfg.allow_production_writes:
             raise ProductionWriteBlocked()
         headers = {
@@ -127,10 +161,7 @@ class AvanfinityClient:
         except ValueError:
             j = None
         if r.is_success:
-            data = j.get("data") if isinstance(j, dict) else None
-            if not isinstance(data, dict):
-                raise SmsError("bad answer", outcome=unsure, error_code="bad_response")
-            return data
+            return j.get("data") if isinstance(j, dict) else None
         raw = j.get("errorCode") if isinstance(j, dict) else None
         kind = raw if isinstance(raw, str) and _CODE_RE.fullmatch(raw) else None
         code, outcome = _verdict(r.status_code, kind, unsure)

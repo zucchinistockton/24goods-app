@@ -383,16 +383,11 @@ class VmcardioSupplier:
             return None
         return (status, available)
 
-    async def finish_dedicated_card(
-        self, card_id: str, *, key: str = "", hold: bool = False
-    ) -> Decimal | None:
+    async def finish_dedicated_card(self, card_id: str, *, key: str = "") -> Leftover | None:
         """The order is over (or never reached zzshu): move what is left back to the account
-        (``refundCard``) and, unless ``hold``, delete the card (which returns the rest). Returns
-        the leftover that went back (USD) or ``None`` when nothing could be confirmed (the card
-        stays; the caller audits it for staff). ``hold`` (ADR-066): FREEZE the card after the
-        refund (``/v2/freezeCard`` status ``CANCELLED``, the vendor's word for frozen); the engine
-        then keeps it (ADR-079; a vmcardio card is never offered for reuse, because this vendor
-        gives no usage read). A refused freeze falls back to the delete. ``key`` is unused here:
+        (``refundCard``) and FREEZE the card (``/v2/freezeCard`` status ``CANCELLED``, the vendor's
+        word for frozen). It is never deleted (ADR-096). Returns the leftover that went back (USD)
+        or ``None`` when the card is not frozen (the caller warns staff). ``key`` is unused here:
         this vendor's request ids are unique for ever already."""
         vid = vm_id_of(card_id)
         if vid is None:
@@ -426,35 +421,17 @@ class VmcardioSupplier:
                 refunded = True
             except SupplierError as exc:
                 log.warning("dedicated card refund refused reason=%s", exc.reason)
-        if hold and status in ("ACTIVE", "CANCELLED"):
-            frozen = status == "CANCELLED"
-            if not frozen:
-                try:
-                    await self.client.call(
-                        "/v2/freezeCard", {"vm_card_id": vid, "status": "CANCELLED"}
-                    )
-                    frozen = True
-                except SupplierError as exc:
-                    log.warning("dedicated card freeze refused reason=%s", exc.reason)
-            if frozen:
-                self._wallet_hit = None
-                # what MOVED now; ``REFUND_KEEP`` stays on the frozen card and comes back with
-                # the delete, which reports it in its turn
-                kept = Leftover(amt if refunded else Decimal(0))
-                kept.refunded = refunded
-                kept.frozen = True
-                return kept
-        try:
-            await self.client.call(
-                "/v2/deleteCard", {"vm_card_id": vid}, request_id=f"vd-{vid}-{bucket}"[:64]
-            )
-        except SupplierError as exc:
-            log.warning("dedicated card delete refused reason=%s", exc.reason)
-            return None
         self._wallet_hit = None
-        out = Leftover(available)
-        out.refunded = refunded
-        return out
+        if status != "CANCELLED":
+            try:
+                await self.client.call("/v2/freezeCard", {"vm_card_id": vid, "status": "CANCELLED"})
+            except SupplierError as exc:
+                log.warning("dedicated card freeze refused reason=%s", exc.reason)
+                return None
+        kept = Leftover(amt if refunded else Decimal(0))  # ``REFUND_KEEP`` stays on the card
+        kept.refunded = refunded
+        kept.frozen = True
+        return kept
 
     # ---- the Supplier protocol: nothing is sold through this adapter
     async def availability(self, offer: OfferSpec) -> Availability:

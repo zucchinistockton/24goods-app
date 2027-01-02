@@ -29,6 +29,7 @@ from app.modules.admin.suppliers import _dec, _iso, platform_admin
 from app.modules.admin.variants import source_cost_guard
 from app.modules.catalog.regions import is_half_plan, options_of, source_matches_options
 from app.procurement.funding import funding_card_clash
+from app.suppliers.avanfinity.chatgpt import gpt_spec
 from app.suppliers.avanfinity.telegram import telegram_spec
 from app.suppliers.base import OfferSpec
 from app.suppliers.direct_credential import TELEGRAM, DirectProduct
@@ -163,8 +164,10 @@ def _card_mode_guard(kind: str, p: OfferParams) -> None:
 
 def _valid_params(kind: str, params: dict[str, Any], adapter: str = "zovocard") -> bool:
     spec = OfferSpec(kind=kind, params=params)  # type: ignore[arg-type]
-    if adapter == "avanfinity" or params.get("product") == TELEGRAM:
-        return adapter == "avanfinity" and telegram_spec(spec) is not None
+    if adapter == "avanfinity":  # ADR-091 a Telegram gift, ADR-096 a ChatGPT plan or credits
+        return (telegram_spec(spec) or gpt_spec(spec)) is not None
+    if params.get("product") == TELEGRAM:
+        return False
     # ADR-055 issuer; ADR-057 / 088 / 090 SMS (sms_products, not offers)
     if adapter == "vmcardio" or adapter in SMS_ADAPTERS:
         return False
@@ -191,7 +194,10 @@ async def _direct_checks(
     sandbox supplier (S-L1)."""
     if offer_kind != "direct":
         return
-    if supplier.adapter == "zzshu":  # its cards are opened per order: no funding card to vet
+    if supplier.adapter == "zzshu" or (
+        supplier.adapter == "avanfinity" and "card_id" not in params
+    ):
+        # no funding card to vet: zzshu gets a new one per order, Avanfinity picks or opens its own
         if enabling and res.settings.env == "prod" and supplier.env == "sandbox":
             raise Validation(
                 "A sandbox supplier cannot take real buyers' sessions in production",

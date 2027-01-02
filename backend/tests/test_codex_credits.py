@@ -197,7 +197,7 @@ async def test_no_price_in_the_order_currency_means_no_order(env, dup):
 
 # ------------------------------------------------------------------ the standby supplier
 async def _with_standby(env, dup, vendor, zz, plan):
-    await _funding(env, auto_recharge=True, zzshu_card_hold_days=0)
+    await _funding(env, auto_recharge=True)
     zsid, _o = await _zovo(dup, vendor, {**CREDIT, "plan": plan}, priority=10)
     http = httpx.AsyncClient(transport=httpx.ASGITransport(app=create_mock_zzshu(zz)))
     client = ZzshuClient(

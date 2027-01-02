@@ -43,6 +43,7 @@ from app.modules.admin.procurement_options import router as admin_procurement_op
 from app.modules.admin.procurement_pricing import router as admin_procurement_pricing_router
 from app.modules.admin.procurement_redeem import router as admin_procurement_redeem_router
 from app.modules.admin.procurement_sources import router as admin_procurement_sources_router
+from app.modules.admin.procurement_zzshu import router as admin_procurement_zzshu_router
 from app.modules.admin.router import router as admin_router
 from app.modules.admin.settings import router as admin_settings_router
 from app.modules.admin.sms import router as admin_sms_router
@@ -231,6 +232,7 @@ def api_router() -> APIRouter:
         admin_procurement_funding_router,
         admin_crypto_wallets_router,
         admin_procurement_redeem_router,
+        admin_procurement_zzshu_router,
         admin_procurement_pricing_router,
         admin_procurement_options_router,
         admin_sms_router,

@@ -37,6 +37,7 @@ from app.models import (
     Order,
     ProcurementCredential,
     ProcurementJob,
+    SupplierAccount,
     SupplierOffer,
     User,
 )
@@ -525,8 +526,9 @@ async def queue_new_attempt(
     return order
 
 
-async def retryable_job(db: AsyncSession, order: Order) -> uuid.UUID | None:
-    """The job of this order the BUYER may start again now, or ``None``."""
+async def retryable_job(db: AsyncSession, order: Order) -> tuple[uuid.UUID, bool] | None:
+    """The job of this order the BUYER may start again now, or ``None``. The flag: the supplier's
+    order is still open and only waits for the fresh sign-in (ADR-096)."""
     row = (
         await db.execute(
             select(
@@ -538,8 +540,10 @@ async def retryable_job(db: AsyncSession, order: Order) -> uuid.UUID | None:
                 ProcurementJob.maybe_sent,
                 ProcurementJob.progress,
                 SupplierOffer.params["card_mode"].astext.label("card_mode"),
+                SupplierAccount.adapter,
             )
             .join(SupplierOffer, SupplierOffer.id == ProcurementJob.offer_id)
+            .join(SupplierAccount, SupplierAccount.id == SupplierOffer.supplier_id)
             .where(
                 ProcurementJob.tenant_id == order.tenant_id,
                 ProcurementJob.order_id == order.id,
@@ -551,7 +555,10 @@ async def retryable_job(db: AsyncSession, order: Order) -> uuid.UUID | None:
     ).first()
     if row is None or order.status not in ("paid", "manual_review"):
         return None
-    if not dp.buyer_may_retry(row, auto_card=(row.card_mode or "fixed") != "fixed"):
+    if row.upstream_ref and row.adapter not in engine.CHECKS_FIRST:
+        return None  # this supplier cannot be asked for a second order
+    other_card = (row.card_mode or "fixed") != "fixed" or row.adapter == "avanfinity"
+    if not dp.buyer_may_retry(row, auto_card=other_card):
         return None
     if order.status == "manual_review":
         from app.modules.orders.admin import hold_reason  # (it imports this module)
@@ -559,7 +566,7 @@ async def retryable_job(db: AsyncSession, order: Order) -> uuid.UUID | None:
         reason, _kind = await hold_reason(db, order)
         if reason != "procurement_failed":
             return None  # held for another reason (payment, risk): staff decide
-    return row.id
+    return row.id, bool(row.upstream_ref) and row.error_code == dp.SESSION_NEEDED
 
 
 async def owner_info(db: AsyncSession, order: Order) -> dict[str, Any]:
@@ -721,8 +728,10 @@ async def resupply(
             code="session_other_account",
         )
     seal = DirectSeal(vendor_product, checked.email_masked, checked.canonical, share=share)
-    if order.product_id is not None:
-        # the new session gets the same account pre-check as at checkout (review-v12 §24)
+    again = await retryable_job(db, order)
+    if order.product_id is not None and not (again and again[1]):
+        # the new session gets the same account pre-check as at checkout (review-v12 §24). Not for
+        # an order that only waits for it: the supplier checks it there, and the plan may be active
         await preflight(
             db,
             sealer,
@@ -738,7 +747,8 @@ async def resupply(
             ip=ip,
             order_id=order.id,
         )
-    job_id = await retryable_job(db, order)
+        again = await retryable_job(db, order)
+    job_id = again[0] if again else None
     if job_id is not None:
         tenant_id = order.tenant_id
         await db.rollback()  # procurement locks the job itself

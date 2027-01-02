@@ -61,7 +61,7 @@ from app.models import (
     SupplierOffer,
     SupplierWebhookEvent,
 )
-from app.procurement import ledger, topups
+from app.procurement import ledger, routing, topups
 from app.procurement.context import ProcurementContext
 from app.procurement.funding import (
     IN_FLIGHT_STATES,
@@ -109,6 +109,7 @@ ACTIVE = ("queued", "submitting", "accepted_pending")
 WORK = (*ACTIVE, "void_pending")  # states the poller leases (void_pending: disable upstream)
 POLL_STEPS = (15, 30, 60, 120, 300, 600, 900)  # seconds; capped at 15 min (spec §6)
 MAX_RETRIES = 10
+SWITCH_AFTER = 3  # unanswered tries of a direct order before another source is asked (ADR-096)
 MAX_RECONCILE = 40
 STUCK_AFTER = timedelta(minutes=30)
 # availability() reasons that mean "this plan cannot be bought" (anything else = lookup failed)
@@ -319,34 +320,25 @@ async def candidates(
         k = n % len(rows)
         rows = rows[k:] + rows[:k]
     if order.delivery_mode == "upstream_direct" and len(rows) > 1:
-        rows = await _demote_cooling(ctx, rows)
+        first = await _zzshu_first(db, order.tenant_id, rows)
+        rows = await routing.arrange(ctx.redis, rows, lambda r: first and r.ref.adapter == "zzshu")
     return rows
 
 
-# ADR-054: ZovoCard direct orders that fail DEFINITELY before any charge, repeatedly, put the
-# supplier's direct sources behind the others for a while (never removed: with nothing else
-# usable they are still tried). Fixed window counter in Redis (the procurement ACL allows only
-# get / mget / set / del / incr / incrby / expire / ttl / multi-exec on ``rl:proc:*``; see
-# deploy/bootstrap.sh and tests/test_redis_acl.py).
-PRECHARGE_LIMIT = 3  # failures ...
-PRECHARGE_WINDOW_S = 3600  # ... within this window start the cool-down
-COOLDOWN_S = 1800
-
-
-def _cool_key(supplier_id: uuid.UUID) -> str:
-    return f"rl:proc:cool:{supplier_id}"
-
-
-async def _demote_cooling(ctx: HasRedis, rows: list[OfferRow]) -> list[OfferRow]:
-    cooling: dict[uuid.UUID, bool] = {}
-    for r in rows:
-        if r.ref.adapter == "zovocard" and r.supplier_id not in cooling:
-            try:
-                cooling[r.supplier_id] = await ctx.redis.get(_cool_key(r.supplier_id)) is not None
-            except Exception:  # Redis down: the configured order stands
-                cooling[r.supplier_id] = False
-    keep = [r for r in rows if not cooling.get(r.supplier_id)]
-    return keep + [r for r in rows if cooling.get(r.supplier_id)]
+async def _zzshu_first(db: AsyncSession, tenant_id: uuid.UUID, rows: list[OfferRow]) -> bool:
+    """A ZZSHU promotion (ADR-096) is on and one of ``rows`` is a ZZSHU source."""
+    sid = next((r.supplier_id for r in rows if r.ref.adapter == "zzshu"), None)
+    if sid is None:
+        return False
+    funding = await topups.settings_of(db, tenant_id)
+    if funding["zzshu_first"] == "off":
+        return False
+    kept = await db.scalar(
+        select(SupplierAccount.settings).where(
+            SupplierAccount.tenant_id == tenant_id, SupplierAccount.id == sid
+        )
+    )
+    return routing.promotion(funding, kept)
 
 
 async def pick_candidates(
@@ -479,26 +471,26 @@ async def _buyer_can_fix(db: AsyncSession, job: ProcurementJob) -> bool:
 
 
 SETTLED_CARD_CODES = frozenset(
-    # the card was dealt with: deleted (``card_swept``), refunded and frozen (``card_frozen``,
-    # ADR-066) or already reported to staff (``card_unswept``)
+    # the card was dealt with: refunded and frozen (``card_frozen``), gone at the issuer
+    # (``card_swept``) or already reported to staff (``card_unswept``)
     {"card_swept", "card_frozen", "card_unswept"}
 )
 
 
 def _zzshu_card_unswept(job: ProcurementJob) -> bool:
-    """The job's timeline shows a zzshu dedicated card the job got - opened or taken back into use
-    (ADR-079) - and never finished, so it may still hold money nobody is looking after."""
+    """The job's timeline shows a zzshu dedicated card that was opened and never finished, so it may
+    still hold money nobody is looking after."""
     events = (job.progress or {}).get("events")
     if not isinstance(events, list):
         return False
     codes = {e.get("code") for e in events if isinstance(e, dict) and e.get("cat") == "zzshu"}
-    return bool(codes & {"card_opened", "card_reused"}) and not codes & SETTLED_CARD_CODES
+    return "card_opened" in codes and not codes & SETTLED_CARD_CODES
 
 
 WATCH_REASONS = frozenset(
     {
         "pending_too_long", "unresolved", "retry_exhausted", "replay_expired", "offer_changed",
-        "offer_missing", "upstream_lost",
+        "offer_missing", "upstream_lost", progress.SESSION_NEEDED,
     }
 )  # fmt: skip
 WATCH_EVERY = timedelta(minutes=15)
@@ -1055,8 +1047,7 @@ def _spec(
     upgrade_usd: Decimal | None = None,
     cancel_renewal: bool = False,
     card_open: CardOpenState | None = None,
-    card_hold_days: int | None = None,
-    reusable_cards: tuple[str, ...] = (),
+    avoid_cards: tuple[str, ...] = (),
 ) -> JobSpec:
     voiding = mode in ("void", "dvoid")
     tol = Decimal(str(tolerance))
@@ -1087,8 +1078,7 @@ def _spec(
         upgrade_max_usd=upgrade_usd,
         cancel_renewal=cancel_renewal,
         card_open=card_open,
-        card_hold_days=card_hold_days,
-        reusable_cards=reusable_cards,
+        avoid_cards=avoid_cards,
     )
 
 
@@ -1174,20 +1164,20 @@ async def _failover(
     actor_id: uuid.UUID | None = None,
     actor_role: str = "system",
     ip: str | None = None,
-    only_adapter: str | None = None,
+    settled: bool = False,
+    adapters: frozenset[str] | None = None,
 ) -> None:
-    """``only_adapter`` is set ONLY by the definite pre-charge exception (ADR-054,
-    :func:`_precharge_failover`): the job already holds a supplier order that provably charged
-    nothing, and only a source of that adapter may take it."""
-    if (job.maybe_sent or job.upstream_ref) and only_adapter is None:
+    """Move a job to its next source. ``settled`` is set ONLY by :func:`_switch_source`: the job
+    holds a supplier order that is over and provably charged nothing. ``adapters``: only these."""
+    if (job.maybe_sent or job.upstream_ref) and not settled:
         # another supplier is only ever tried when the first one is known to have done nothing
         await _needs_manual(db, job, f"maybe_sent:{reason}")
         return
     tried = [*list(job.tried_offer_ids or []), *([job.offer_id] if job.offer_id else [])]
     job.tried_offer_ids = tried
     cands = await pick_candidates(ctx, db, order, tried)
-    if only_adapter is not None:
-        cands = [c for c in cands if c.ref.adapter == only_adapter]
+    if adapters is not None:
+        cands = [c for c in cands if c.ref.adapter in adapters]
     if not cands:
         await _needs_manual(db, job, f"no_source:{reason}")
         return
@@ -1199,9 +1189,9 @@ async def _failover(
     job.step = "submit"
     job.first_sent_at = None
     job.upstream_ref = None
-    if only_adapter is not None:  # the failed order is over: the job is "never sent" again
+    if job.kind == "direct":  # the last source is finished with it: the job is "never sent" again
         job.maybe_sent = False
-        job.upstream_status = None
+        job.upstream_status = job.cost = None
         job.card_id = job.card_last4 = job.used_card_id = job.used_last4 = None
         job.card_candidates = job.card_candidates_at = job.card_wait_since = None
         job.card_attempt = 0
@@ -1214,45 +1204,68 @@ async def _failover(
     )
 
 
-async def _note_precharge_failure(
-    ctx: ProcurementContext, db: AsyncSession, job: ProcurementJob
-) -> None:
-    """Count one definite pre-charge failure of a ZovoCard direct order; at
-    :data:`PRECHARGE_LIMIT` within :data:`PRECHARGE_WINDOW_S` start the cool-down of that
-    supplier's direct sources and leave one audit row (the API alerts staff from it)."""
+async def _note_failure(ctx: ProcurementContext, db: AsyncSession, job: ProcurementJob) -> None:
+    """One supplier order that failed without a charge. The third in a row puts the source behind
+    the others (:mod:`app.procurement.routing`) and leaves one audit row, which alerts staff."""
     if job.supplier_id is None or progress.last_problem(job.progress) in progress.CARD_INNOCENT:
         return  # the buyer's own account was refused: it says nothing about the supplier
-    try:
-        key = f"rl:proc:pcf:{job.supplier_id}"
-        n = int(await ctx.redis.incr(key))
-        if n == 1:
-            await ctx.redis.expire(key, PRECHARGE_WINDOW_S)
-        if n < PRECHARGE_LIMIT:
-            return
-        cool = int(await ctx.redis.incr(_cool_key(job.supplier_id)))
-        if cool == 1:  # a new cool-down (a running one is not extended or announced again)
-            await ctx.redis.expire(_cool_key(job.supplier_id), COOLDOWN_S)
-        else:
-            return
-    except Exception as exc:  # Redis down: no cool-down, the failover itself still works
-        log.warning("cool-down counter failed error=%s", type(exc).__name__)
-        return
-    await audit(
-        db,
-        tenant_id=job.tenant_id,
-        action="procurement.direct_cooldown",
-        target=f"supplier:{job.supplier_id}",
-        detail={
-            "failures": n,
-            "window_s": PRECHARGE_WINDOW_S,
-            "cooldown_s": COOLDOWN_S,
-            "order_id": str(job.order_id),
-        },
-        severity="critical",
+    product = await _product_of(db, job)
+    if moved := await routing.failed(ctx.redis, job.supplier_id, product):
+        await audit(
+            db,
+            tenant_id=job.tenant_id,
+            action="procurement.direct_cooldown",
+            target=f"supplier:{job.supplier_id}",
+            detail={
+                "failures": moved[0],
+                "cooldown_s": moved[1],
+                "product": product,
+                "order_id": str(job.order_id),
+            },
+            severity="critical",
+        )
+
+
+async def keep_points_cost(
+    db: AsyncSession, tenant_id: uuid.UUID, supplier_id: uuid.UUID, points: int
+) -> None:
+    """What the last finished ZZSHU order cost in points (``routing.promotion`` reads it)."""
+    where = (SupplierAccount.tenant_id == tenant_id, SupplierAccount.id == supplier_id)
+    kept = await db.scalar(select(SupplierAccount.settings).where(*where))
+    new = {**(kept or {}), "order_points": points, "order_points_at": utcnow().isoformat()}
+    await db.execute(update(SupplierAccount).where(*where).values(settings=new))
+
+
+async def _product_of(db: AsyncSession, job: ProcurementJob) -> str:
+    params = await db.scalar(
+        select(SupplierOffer.params).where(
+            SupplierOffer.id == job.offer_id, SupplierOffer.tenant_id == job.tenant_id
+        )
     )
+    return routing.product_of(params)
 
 
-async def _precharge_failover(
+# refusals that say something about the buyer's account or order, not about the supplier: another
+# source would answer the same, or would pay for what the account already has
+STAYS = frozenset(
+    {
+        "plan_already_active", "invalid_offer", "IDEMPOTENCY_CONFLICT", "order_mismatch",
+        "create_unconfirmed", "credit_plan_required", "plan_required",
+    }
+)  # fmt: skip
+# sources that check the sign-in before anything is paid or opened
+CHECKS_FIRST = frozenset({"zovocard", "avanfinity"})
+
+
+def _sign_in_refused(code: str) -> bool:
+    return "session" in code.lower() and code != "session_other_account"
+
+
+def _about_the_buyer(code: str) -> bool:
+    return code in STAYS or (progress.about_account(code) and not _sign_in_refused(code))
+
+
+async def _switch_source(
     ctx: ProcurementContext,
     db: AsyncSession,
     job: ProcurementJob,
@@ -1260,28 +1273,38 @@ async def _precharge_failover(
     res: Result,
     lease: Lease,
 ) -> bool:
-    """ADR-054 (owner 2026-11-25): the ONE exception to "a job that holds a supplier order is never
-    moved". A ZovoCard direct order that failed DEFINITELY before any charge (``failed_precharge``
-    with its fee and funding hold released / none, set by the adapter as ``precharge_clean``)
-    goes to the zzshu source of the same variant. Anything that may have charged (declined,
-    cancelled, a held fee, an unread status) stays in ``needs_manual``. The ZovoCard reference is
-    kept in the audit row and the job timeline. Returns True when the job was moved."""
-    if (
-        lease.ref.adapter != "zovocard"
-        or not res.precharge_clean
-        or res.error_code != "order_failed_precharge"
-        or not job.upstream_ref
-    ):
+    """ADR-096 (first ADR-054): a direct order that DEFINITELY charged nothing goes to the next
+    source of the same variant by itself. Two cases:
+
+    * the supplier's order is over and its own evidence says nothing was charged
+      (``precharge_clean``, set by the adapter), or
+    * the supplier refused before an order existed, and this job was never sent before.
+
+    Everything else (a charge, a held fee, an unread or unclear answer) stays and staff are told.
+    A refused sign-in is tried only at a source that checks it for free: when that one refuses it
+    too, the buyer is asked for a new one. Returns True when the job was moved."""
+    code = res.error_code or ""
+    ref, before = job.upstream_ref, job.offer_id
+    adapters: frozenset[str] | None = None
+    if ref:
+        if not res.precharge_clean or code != "order_failed_precharge":
+            return False
+        await _note_failure(ctx, db, job)
+        if progress.last_problem(job.progress) == "session":
+            adapters = CHECKS_FIRST
+    elif lease.mode != "submit" or lease.prior_send or job.maybe_sent or _about_the_buyer(code):
         return False
-    await _note_precharge_failure(ctx, db, job)
+    elif _sign_in_refused(code):
+        adapters = CHECKS_FIRST
     tried = [*list(job.tried_offer_ids or []), *([job.offer_id] if job.offer_id else [])]
     cands = await pick_candidates(ctx, db, order, tried)
-    if not any(c.ref.adapter == "zzshu" for c in cands):
-        return False  # no standby source: the job goes to staff as before
-    before_ref, before_offer = job.upstream_ref, job.offer_id
-    await _failover(ctx, db, job, order, "precharge_failed", only_adapter="zzshu")
-    if job.state != "queued" or job.offer_id == before_offer:  # (cannot happen: checked above)
+    if not any(adapters is None or c.ref.adapter in adapters for c in cands):
+        return False  # no other source: the job goes to staff as before
+    reason = "precharge_failed" if ref else (code or "refused")
+    await _failover(ctx, db, job, order, reason, settled=bool(ref), adapters=adapters)
+    if job.state != "queued" or job.offer_id == before:  # (cannot happen: checked above)
         return job.state == "needs_manual"
+    to = (await _offer_any(db, job)) if job.offer_id else None
     await audit(
         db,
         tenant_id=job.tenant_id,
@@ -1289,10 +1312,13 @@ async def _precharge_failover(
         target=f"procurement_job:{job.id}",
         detail={
             "order_id": str(job.order_id),
-            "from_ref": clean_detail(before_ref),
-            "from_offer": str(before_offer),
+            "from": lease.ref.code,
+            "to": to.ref.code if to else None,
+            "from_ref": clean_detail(ref or "") or None,
+            "from_offer": str(before),
             "to_offer": str(job.offer_id),
-            "vendor": clean_detail(res.detail or "failed_precharge"),
+            "code": clean_detail(code),
+            "vendor": clean_detail(res.detail or ""),
         },
         severity="warning",
     )
@@ -1301,16 +1327,18 @@ async def _precharge_failover(
         {
             "events": [
                 {
-                    "tid": f"failover-{before_ref}"[:64],
+                    "tid": f"failover-{ref or job.idempotency_key}"[:64],
                     "cat": "failover",
                     "code": "precharge_failover",
-                    "msg": "ZovoCard order failed before any charge; sent to the standby source",
+                    "msg": f"{lease.ref.code}: not charged, {clean_detail(code)}. "
+                    f"Sent to the next source: {to.ref.code if to else '-'}",
                 }
             ]
         },
         "engine",
         utcnow(),
     )
+    job.progress = progress.restart(job.progress)
     return True
 
 
@@ -1322,7 +1350,8 @@ def _balance_gate(ctx: ProcurementContext, offer: OfferRow, now: datetime) -> st
     # ADR-091: a Telegram order is paid from our card at Avanfinity, and its pre-check reads card
     # and wallet live. The breaker reserves the job's whole cost from the wallet, so a job that had
     # already loaded the card would block itself
-    if offer.breaker_kind == "balance" and offer.ref.adapter != "avanfinity":
+    own_card = offer.ref.adapter == "avanfinity" and "card_id" in offer.params
+    if offer.breaker_kind == "balance" and not own_card:
         return "balance_breaker"
     stale = timedelta(seconds=ctx.settings.balance_stale_s)
     if offer.balance_at is None or now - offer.balance_at > stale:
@@ -1641,7 +1670,7 @@ async def _lease(ctx: ProcurementContext, job_id: uuid.UUID, tenant_id: uuid.UUI
                 job.first_sent_at = now
             elif (
                 job.kind == "direct"
-                and not _dedicated(offer)
+                and not (_dedicated(offer) or _supplier_picks(offer))
                 and await _card_busy(ctx, db, job, offer)
             ):
                 # another order is at the vendor on the SAME funding card: wait, never fail over
@@ -1670,7 +1699,14 @@ async def _lease(ctx: ProcurementContext, job_id: uuid.UUID, tenant_id: uuid.UUI
                     await _needs_manual(db, job, "offer_missing")
                     await db.commit()
                     return None
-            if mode != "void" and (problem := _replay_problem(ctx, job, offer, now)):
+            if (
+                mode != "void"
+                and (problem := _replay_problem(ctx, job, offer, now))
+                and not (
+                    # its order is known and waits for the buyer's new sign-in: nothing is replayed
+                    problem == "replay_expired" and mode == "submit" and job.upstream_ref
+                )
+            ):
                 await _needs_manual(db, job, problem)  # maybe charged: never replayed
                 await db.commit()
                 return None
@@ -1714,17 +1750,7 @@ async def _lease(ctx: ProcurementContext, job_id: uuid.UUID, tenant_id: uuid.UUI
             card_open=(
                 _card_open_state(ctx, job) if _dedicated(offer) and mode == "submit" else None
             ),
-            card_hold_days=(
-                topups.hold_days(await topups.settings_of(db, job.tenant_id))
-                if _dedicated(offer) and mode == "query"
-                else None
-            ),
-            # ADR-079: only a job that has no card yet may take a kept one back into use
-            reusable_cards=(
-                await _reusable_cards(db, job, offer)
-                if _dedicated(offer) and mode == "submit" and not job.card_id
-                else ()
-            ),
+            avoid_cards=await _other_cards(db, job, offer) if _supplier_picks(offer) else (),
         )
         lease = Lease(
             job.id, job.tenant_id, mode, job.state, job.step, job.idempotency_key,
@@ -1793,7 +1819,7 @@ async def _direct_gate(
         return problem
     if ctx.settings.env == "prod" and offer.ref.env == "sandbox":
         return "sandbox_in_prod"  # a real buyer's session never goes to the sandbox (S-L1)
-    if _dedicated(offer):
+    if _dedicated(offer) or _supplier_picks(offer):
         return None
     if _auto_card(offer):
         return None  # the picked card is checked against the same rule when it is assigned
@@ -1804,83 +1830,30 @@ async def _direct_gate(
 
 
 def _dedicated(offer: OfferRow) -> bool:
-    """A zzshu source (ADR-054): its adapter uses a card of its own per order - a kept one or a
-    new one (ADR-079) - so there is no funding card to pick, check or serialise."""
+    """A zzshu source (ADR-054): its adapter opens a new card for every order (ADR-096), so there is
+    no funding card to pick, check or serialise."""
     return offer.ref.adapter == "zzshu"
 
 
-REUSE_CANDIDATES = 3  # ADR-079: kept cards handed to the adapter, longest rested first
-# ADR-079: a job in one of these states may still put a charge on the card it holds, so that card
-# is not free for another order. Wider than ``IN_FLIGHT_STATES`` on purpose: a ``queued`` job that
-# has already taken a card, and a ``needs_manual`` one staff are still working on, both hold it.
-HOLDS_CARD_STATES = ("queued", "submitting", "accepted_pending", "needs_manual")
+def _supplier_picks(offer: OfferRow) -> bool:
+    """ADR-096: the supplier takes one of our cards at its own or opens one (ChatGPT at Avanfinity).
+    There is no funding card of ours to pick, check or serialise here."""
+    return offer.ref.adapter == "avanfinity" and "card_id" not in offer.params
 
 
-async def _reusable_cards(
-    db: AsyncSession, job: ProcurementJob, offer: OfferRow
-) -> tuple[str, ...]:
-    """ADR-079: the ids of KEPT (frozen) dedicated cards this job may take back into use instead
-    of paying the issuer to open a new card, longest rested first.
-
-    ``card_kept_at`` is where the card is parked, and it is CARD-centric: the job that takes a card
-    back into use clears it from every other row of that card (:func:`_take_card`), so a card is a
-    candidate only while exactly one finished job still holds it for the next order. Reading the
-    newest job row of each card instead would hand the same card to two orders, because the job
-    that takes a card is not always the newest-CREATED one: an older queued job that attaches the
-    card later leaves the previous order's kept row untouched and visible. A card still resting
-    (``card_hold_until``) or deleted is never offered, a card any unfinished job of ours holds is
-    skipped, and the query is pinned to this tenant and this supplier - a kept card is never
-    offered across tenants."""
-    rows = (
-        await db.execute(
-            select(ProcurementJob.card_id)
-            .where(
-                ProcurementJob.tenant_id == job.tenant_id,
-                ProcurementJob.supplier_id == offer.supplier_id,
-                ProcurementJob.kind == "direct",
-                ProcurementJob.card_id.is_not(None),
-                ProcurementJob.card_kept_at.is_not(None),
-                ProcurementJob.card_hold_until.is_(None),
-                ProcurementJob.id != job.id,
-            )
-            .order_by(ProcurementJob.card_kept_at)
-            .limit(REUSE_CANDIDATES * 3)
-        )
-    ).scalars().all()  # fmt: skip
-    out: list[str] = []
-    for cid in rows:
-        if not cid or not cid.isdigit() or cid in out:
-            continue  # a vmcardio card (``vm:<id>``, ADR-055) cannot be frozen, so never kept
-        busy = await db.scalar(
-            select(func.count(ProcurementJob.id)).where(
-                ProcurementJob.tenant_id == job.tenant_id,
-                ProcurementJob.state.in_(HOLDS_CARD_STATES),
-                func.coalesce(ProcurementJob.used_card_id, ProcurementJob.card_id) == cid,
-            )
-        )
-        if busy:
-            continue
-        out.append(cid)
-        if len(out) >= REUSE_CANDIDATES:
-            break
-    return tuple(out)
-
-
-async def _take_card(db: AsyncSession, job: ProcurementJob, card_id: str) -> None:
-    """ADR-079: ``job`` now holds dedicated card ``card_id``, so no other job's row may still park
-    it for the next order. Clearing ``card_kept_at`` everywhere else (this tenant, this card) keeps
-    one card to one order even when the taking job is not the newest row of that card, and the job
-    sets its own ``card_kept_at`` back when it finishes and the issuer freezes the card."""
-    await db.execute(
-        update(ProcurementJob)
+async def _other_cards(db: AsyncSession, job: ProcurementJob, offer: OfferRow) -> tuple[str, ...]:
+    """Cards at this supplier that it must not take for ``job``: the ones a source of another
+    product names as its own (the Telegram card), and the ones that already failed this order."""
+    named = await db.scalars(
+        select(SupplierOffer.params["card_id"].astext)
         .where(
-            ProcurementJob.tenant_id == job.tenant_id,
-            ProcurementJob.card_id == card_id,
-            ProcurementJob.id != job.id,
-            ProcurementJob.card_kept_at.is_not(None),
+            SupplierOffer.tenant_id == job.tenant_id,
+            SupplierOffer.supplier_id == offer.supplier_id,
+            SupplierOffer.params["card_id"].astext.is_not(None),
         )
-        .values(card_kept_at=None)
+        .distinct()
     )
+    return tuple(sorted({c for c in named if c} | progress.avoided_cards(job.progress)))
 
 
 def _auto_card(offer: OfferRow) -> bool:
@@ -2237,9 +2210,12 @@ async def _call(ctx: ProcurementContext, lease: Lease) -> Result:
             # an ambiguous write stays ambiguous whatever the catalog says afterwards: a plan
             # can sell out or be paused BECAUSE this write ran, so "not offered now" proves
             # nothing about it (re-audit F1). Only the fresh pre-check keeps a paused plan away.
-            if lease.spec.offer.kind == "direct" and not lease.spec.upstream_ref:
+            if lease.spec.offer.kind == "direct" and (
+                not lease.spec.upstream_ref or lease.ref.adapter == "avanfinity"
+            ):
                 # the buyer's session is opened here, in memory, for this one call; a job that
-                # already knows its order never needs it (it only reads)
+                # already knows its order only reads, except at a supplier whose order can wait for
+                # a fresh sign-in (ADR-096)
                 cred, problem = await _open_credential(ctx, lease)
                 if cred is None:
                     return Result(Outcome.FATAL, error_code=problem or "credential_unreadable")
@@ -2510,7 +2486,15 @@ async def _apply_precheck(
         await _failover(ctx, db, job, order, res.error_code or dr.FUNDS_INSUFFICIENT)
     else:
         job.error_code = clean_detail(res.error_code or "precheck_failed")
-        if job.attempts > MAX_RETRIES:
+        tried = [*list(job.tried_offer_ids or []), *([job.offer_id] if job.offer_id else [])]
+        if (
+            job.kind == "direct"
+            and job.attempts >= SWITCH_AFTER
+            and not job.maybe_sent
+            and await candidates(ctx, db, order, tried)
+        ):  # ADR-096: the supplier does not answer; a paid order does not wait for it
+            await _failover(ctx, db, job, order, job.error_code)
+        elif job.attempts > MAX_RETRIES:
             await _needs_manual(db, job, "precheck_failed")
         else:
             job.next_poll_at = now + _backoff(job.attempts, res.retry_after)
@@ -2891,7 +2875,8 @@ async def _apply(ctx: ProcurementContext, lease: Lease, res: Result) -> None:
             # at once (owner 2026-11-19); a failed top-up moved nothing either
             if not lease.prior_send:
                 _unsent(job)
-            await _needs_manual(db, job, res.error_code or dr.FUNDS_INSUFFICIENT)
+            if not await _switch_source(ctx, db, job, order, res, lease):
+                await _needs_manual(db, job, res.error_code or dr.FUNDS_INSUFFICIENT)
             await db.commit()
             return
         if (
@@ -2920,6 +2905,10 @@ async def _apply(ctx: ProcurementContext, lease: Lease, res: Result) -> None:
             await db.commit()
             return
         if o is Outcome.OK:
+            if job.kind == "direct" and job.supplier_id is not None:
+                await routing.worked(ctx.redis, job.supplier_id, await _product_of(db, job))
+                if res.points_cost is not None:
+                    await keep_points_cost(db, job.tenant_id, job.supplier_id, res.points_cost)
             await _fulfil(ctx, db, job, order, res)
             await _check_cost_bound(db, job, res, lease.spec.cost_bound)
         elif o is Outcome.ACCEPTED_PENDING:
@@ -2950,6 +2939,12 @@ async def _apply(ctx: ProcurementContext, lease: Lease, res: Result) -> None:
                 # the dedicated card is open and now recorded: send at once, not a failed attempt
                 job.attempts = max(0, job.attempts - 1)
                 job.next_poll_at = now
+            elif (
+                job.attempts >= SWITCH_AFTER
+                and lease.ref.adapter != "zzshu"  # (its card is open and may hold money)
+                and await _switch_source(ctx, db, job, order, res, lease)
+            ):
+                pass  # the supplier does not answer and has nothing of this order
             elif job.attempts > MAX_RETRIES:
                 await _needs_manual(db, job, "retry_exhausted")
             else:
@@ -2997,18 +2992,18 @@ async def _apply(ctx: ProcurementContext, lease: Lease, res: Result) -> None:
             else:  # reconcile found nothing: resubmit under the SAME key
                 job.step = "submit"
                 job.next_poll_at = now
-        elif (
-            o is Outcome.FATAL
-            and job.kind == "direct"
-            and lease.mode in ("submit", "query", "verify")
-            and await _precharge_failover(ctx, db, job, order, res, lease)
-        ):
-            pass  # ADR-054: moved to the standby source, nothing was charged
         else:  # FATAL: a deterministic refusal, nothing was executed for this key
             if res.error_code != "IDEMPOTENCY_CONFLICT" and not (
                 job.kind == "direct" and lease.prior_send
             ):
                 _unsent(job)  # (a conflicting key HAS been used: the first request may have run)
+            if (
+                job.kind == "direct"
+                and lease.mode in ("submit", "query", "verify")
+                and await _switch_source(ctx, db, job, order, res, lease)
+            ):
+                await db.commit()  # ADR-096: nothing was charged, the next source has it now
+                return
             await _needs_manual(db, job, res.error_code or "fatal")
             if job.kind == "direct":
                 await _direct_fatal(db, job, res, ctx.settings.direct_decline_limit)
@@ -3031,9 +3026,8 @@ async def _zzshu_card(
     audit log and the job timeline. A card that is left with money after the order is over gets a
     warning row (the API alerts staff).
 
-    ADR-066 / ADR-079: a card the issuer FROZE instead of deleting rests until ``card_hold_until``
-    (0 days = reusable at once); :func:`sweep_held_cards` then marks it reusable (``card_kept_at``)
-    and a later order takes it back into use rather than paying to open a new card."""
+    ADR-096 (owner 2027-01-02): every order has a card of its own. It is frozen when the order is
+    over, never used again and never deleted."""
     if (
         res.card_id
         and (
@@ -3043,14 +3037,10 @@ async def _zzshu_card(
         and not job.card_id
     ):
         job.card_id = res.card_id
-        if mode == "submit" and res.card_id.isdigit():
-            # ADR-079: this order holds the card now - nobody else may reuse it
-            await _take_card(db, job, res.card_id)
     if res.card_last4 and res.card_last4.isdigit() and len(res.card_last4) == 4:
         job.card_last4 = job.card_last4 or res.card_last4
     if res.card_opened is not None and mode == "submit":
-        # counts against the daily cap, as an ``open`` or (ADR-079) a kept card's ``reuse`` top-up
-        await topups.record_open(db, job, *res.card_opened, reused=res.card_reused)
+        await topups.record_open(db, job, *res.card_opened)  # counts against the daily cap
     cid = clean_detail(res.card_id or job.card_id or "", 48)
     issuer = _issuer_of(res.card_id or job.card_id)
     events: list[dict[str, str]] = []
@@ -3075,53 +3065,13 @@ async def _zzshu_card(
             detail={"order_id": str(job.order_id), "issuer": "vmcardio", "request_id": rid},
             severity="warning",
         )
-    for stray in res.cards_abandoned[:3]:
-        # ADR-079: a kept card this pass unfroze, could not use and could not freeze again. The
-        # order goes on with another card, so nothing else would ever mention this one: it is live
-        # with money on it and only staff can close it (security review of #197).
-        sid = clean_detail(stray, 48)
-        events.append(
-            {"tid": f"zzcard-abandoned-{sid}", "cat": "zzshu", "code": "card_abandoned",
-             "msg": f"Kept card {sid} ({_issuer_of(stray)}) was unfrozen for this order, could "
-             f"not be used and could not be frozen again: it is live at the issuer with money on "
-             f"it. Close it in the vendor console"}
-        )  # fmt: skip
-        await audit(
-            db,
-            tenant_id=job.tenant_id,
-            action="procurement.zzshu_card_abandoned",
-            target=f"procurement_job:{job.id}",
-            detail={"order_id": str(job.order_id), "issuer": _issuer_of(stray), "card_id": sid},
-            severity="warning",
-        )
-    if res.card_loaded is not None and res.card_reused:
-        # ADR-079: a kept card taken back into use; ``card_opened`` carries the top-up only, so
-        # the issuer's opening fee was not paid at all
-        events.append(
-            {"tid": f"zzcard-reused-{cid}", "cat": "zzshu", "code": "card_reused",
-             "msg": f"Dedicated card {job.card_last4 or '-'} ({issuer}, {cid}) was kept from an "
-             f"earlier order and taken back into use, holding {res.card_loaded:.2f} USD; no "
-             f"opening fee"}
-        )  # fmt: skip
-    elif res.card_loaded is not None:
+    if res.card_loaded is not None:
         events.append(
             {"tid": f"zzcard-open-{cid}", "cat": "zzshu", "code": "card_opened",
              "msg": f"Dedicated card {job.card_last4 or '-'} ({issuer}, {cid}) opened, loaded "
              f"{res.card_loaded:.2f} USD"}
         )  # fmt: skip
-    hold_until: datetime | None = None
     if res.card_swept and res.card_frozen:
-        # ADR-066: the card is kept, refusing charges, until the hold is over; the sweeper
-        # (:func:`sweep_held_cards`) deletes it then, so a late vendor refund still comes back
-        days = topups.hold_days(await topups.settings_of(db, job.tenant_id))
-        hold_until = now + timedelta(days=days)
-        if days <= 0:
-            # the owner's rest of 0: the card is reusable at once, so no sweeper pass is needed
-            hold_until = None
-            job.card_hold_until = None
-            job.card_kept_at = now
-        else:
-            job.card_hold_until = hold_until
         events.append(
             {"tid": f"zzcard-frozen-{cid}", "cat": "zzshu", "code": "card_frozen",
              "msg": (
@@ -3131,20 +3081,17 @@ async def _zzshu_card(
                  else f"Dedicated card {job.card_last4 or '-'} ({issuer}) was frozen with what "
                  f"was on it (the issuer refused the refund)"
              )
-             + "; it is kept for the next order"
-             + (" and is available now" if hold_until is None
-                else f" and rests until {hold_until:%Y-%m-%d %H:%M} UTC")}
+             + "; it is not used again"}
         )  # fmt: skip
     elif res.card_swept:
-        job.card_hold_until = None
         events.append(
             {"tid": f"zzcard-swept-{cid}", "cat": "zzshu", "code": "card_swept",
              "msg": (
                  f"Dedicated card {job.card_last4 or '-'} ({issuer}) returned "
-                 f"{(res.card_leftover or Decimal(0)):.2f} USD to the wallet and was deleted"
+                 f"{(res.card_leftover or Decimal(0)):.2f} USD to the wallet"
                  if res.card_returned
-                 else f"Dedicated card {job.card_last4 or '-'} ({issuer}) deleted with "
-                 f"{(res.card_leftover or Decimal(0)):.2f} USD on it (the vendor returns it)"
+                 else f"Dedicated card {job.card_last4 or '-'} ({issuer}) is no longer at the "
+                 f"issuer"
              )}
         )  # fmt: skip
     if res.card_loaded is not None or res.card_swept:
@@ -3163,8 +3110,6 @@ async def _zzshu_card(
                 "swept": res.card_swept,
                 "returned": res.card_swept and res.card_returned,
                 "frozen": res.card_frozen,
-                "reused": res.card_reused,
-                "hold_until": hold_until.isoformat() if hold_until else None,
                 "currency": "USD",
             },
             severity="info",
@@ -3176,7 +3121,8 @@ async def _zzshu_card(
         _record_progress(
             job,
             {"events": [{"tid": f"zzcard-unswept-{cid}", "cat": "zzshu", "code": "card_unswept",
-                         "msg": f"Dedicated card {job.card_last4 or '-'} ({issuer}) holds money"}]},
+                         "msg": f"Dedicated card {job.card_last4 or '-'} ({issuer}) was not "
+                         f"confirmed as frozen and may hold money: check it at the issuer"}]},
             "engine",
             now,
         )  # fmt: skip
@@ -3340,156 +3286,6 @@ async def sweep_leftovers(
     return swept
 
 
-async def _keep_held_card(ctx: ProcurementContext, tenant_id: uuid.UUID, job_id: uuid.UUID) -> bool:
-    """ADR-079: ONE job's frozen dedicated card has rested long enough, so it becomes reusable.
-    Nothing is deleted and nothing is moved - the refund ran when the order ended, and the vendor's
-    minimum stays on the card as the start of its next balance. ``False`` = nothing done (the rest
-    stays, so the next pass asks again); a vendor error is raised to the caller.
-    """
-    async with tenant_session(ctx.maker, tenant_id) as db:
-        job = await db.scalar(
-            select(ProcurementJob).where(
-                ProcurementJob.id == job_id, ProcurementJob.tenant_id == tenant_id
-            )
-        )
-        if job is None or job.card_hold_until is None:
-            return False
-        card_id, last4 = job.card_id, job.card_last4
-        offer = await _offer_any(db, job) if job.offer_id else None
-        if not card_id or offer is None:  # nothing to keep (or no way to reach the issuer)
-            job.card_hold_until = None
-            await audit(
-                db,
-                tenant_id=tenant_id,
-                action="procurement.zzshu_card_hold_dropped",
-                target=f"procurement_job:{job_id}",
-                detail={"card_id": clean_detail(card_id or "", 48), "reason": "no_issuer"},
-                severity="warning",
-            )
-            await db.commit()
-            return False
-        ref = offer.ref
-        await db.rollback()
-    sup = engine_supplier(ctx, ref)
-    retire = getattr(sup, "retire_held_card", None)
-    if retire is None:
-        return False
-    state = await retire(card_id)
-    if state is None:
-        # the vendor did not confirm: the card stays in its rest and we ask again - but an hour
-        # later, not on the very next pass. ``sweep_held_cards`` takes the 20 cards whose rest
-        # ended longest ago, so a card the vendor keeps failing on would otherwise sit at the head
-        # of that batch for ever and keep every other card out of it (security review of #197).
-        log.warning("held card state unconfirmed job=%s", job_id)
-        async with tenant_session(ctx.maker, tenant_id) as db:
-            await db.execute(
-                update(ProcurementJob)
-                .where(
-                    ProcurementJob.id == job_id,
-                    ProcurementJob.tenant_id == tenant_id,
-                    ProcurementJob.card_hold_until.is_not(None),
-                )
-                .values(card_hold_until=utcnow() + timedelta(hours=1))
-            )
-            await db.commit()
-        return False
-    status, balance = state
-    issuer = _issuer_of(card_id)
-    cid = clean_detail(card_id, 48)
-    async with tenant_session(ctx.maker, tenant_id) as db:
-        job = await db.scalar(
-            select(ProcurementJob).where(
-                ProcurementJob.id == job_id, ProcurementJob.tenant_id == tenant_id
-            )
-        )
-        if job is None:
-            return True
-        job.card_hold_until = None
-        kept = status == "kept"
-        live = status == "live"
-        # only a card the issuer still has AND still has frozen becomes a candidate; one it no
-        # longer has is simply forgotten, and one that is not frozen is NOT handed to the next
-        # order (``card_kept_at`` stays NULL, so :func:`_reusable_cards` never offers it)
-        job.card_kept_at = utcnow() if kept else None
-        if live:
-            msg = (
-                f"Dedicated card {last4 or '-'} ({issuer}) is NOT frozen at the issuer although "
-                f"the order is over, and holds {balance:.2f} USD: check it in the vendor console. "
-                f"It will not be reused"
-            )
-        elif kept:
-            msg = (
-                f"Dedicated card {last4 or '-'} ({issuer}) rested since the order was over and is "
-                f"available for the next order; {balance:.2f} USD on it"
-            )
-        else:
-            msg = (
-                f"Dedicated card {last4 or '-'} ({issuer}) is no longer at the issuer: "
-                f"nothing to reuse"
-            )
-        _record_progress(
-            job,
-            {"events": [{"tid": f"zzcard-kept-{cid}", "cat": "zzshu",
-                         "code": "card_live" if live else "card_kept" if kept else "card_gone",
-                         "msg": msg}]},
-            "engine",
-            utcnow(),
-        )  # fmt: skip
-        await audit(
-            db,
-            tenant_id=tenant_id,
-            action="procurement.zzshu_card",
-            target=f"procurement_job:{job_id}",
-            detail={
-                "order_id": str(job.order_id),
-                "issuer": issuer,
-                "card_id": cid,
-                "last4": last4,
-                "balance": str(Decimal(balance)),
-                "swept": False,
-                "kept": kept,
-                "frozen": kept,
-                "live": live,
-                "hold_until": None,
-                "currency": "USD",
-            },
-            severity="warning" if live else "info",
-        )
-        await db.commit()
-    return True
-
-
-async def sweep_held_cards(ctx: ProcurementContext, *, force: bool = False) -> int:
-    """ADR-066 / ADR-079: the zzshu dedicated cards whose rest is over become reusable. They stay
-    FROZEN at the issuer the whole time - refusing any charge, while a late refund from the vendor
-    still lands on the card that paid - and are never deleted: the next order unfreezes one instead
-    of paying to open a new card. Returns the cards marked reusable. Throttled by
-    ``card_hold_sweep_interval_s``; one failing card never stops the others."""
-    mono = time.monotonic()
-    interval = ctx.settings.card_hold_sweep_interval_s
-    if not force and ctx.held_swept_at is not None and mono - ctx.held_swept_at < interval:
-        return 0
-    ctx.held_swept_at = mono
-    async with tenant_session(ctx.maker, None) as db:
-        rows = (
-            await db.execute(
-                select(ProcurementJob.id, ProcurementJob.tenant_id)
-                .where(ProcurementJob.card_hold_until <= utcnow())
-                .order_by(ProcurementJob.card_hold_until)
-                .limit(20)
-            )
-        ).all()
-        await db.rollback()
-    done = 0
-    for jid, tid in rows:
-        try:
-            if await _keep_held_card(ctx, tid, jid):
-                done += 1
-        except Exception as exc:  # the rest stays: the next pass asks about the same card again
-            log.error("held card keep failed job=%s error=%s", jid, type(exc).__name__)
-    return done
-
-
 async def sweep_all(ctx: ProcurementContext) -> int:
     """Scheduled leftover sweep (owner 2026-11-21): for every enabled supplier with an enabled
     direct offer of a standard tier, :func:`sweep_leftovers` (same rules as after an order)."""
@@ -3621,12 +3417,13 @@ async def start_new_attempt(
 ) -> str | None:
     """Make a held direct job ready to be sent once more (issue #237). ``None``, or why not.
 
-    Two cases. (1) Nothing was ever sent, the account session was the problem: only the stored
-    session goes. (2) The supplier order failed BEFORE any charge. The rule is the one of the
-    standby failover (ADR-054): only a ZovoCard order that is final and provably charged nothing,
-    and it is read from the vendor NOW, never taken from our row. The new attempt gets a new
-    idempotency key and client request id (:func:`_rekey`, at most ``CARD_MAX_REKEYS``) and avoids
-    the failed card unless the account was the problem.
+    Three cases. (1) Nothing was ever sent, the account session was the problem: only the stored
+    session goes. (2) The supplier order failed BEFORE any charge. The rule is the one of
+    :func:`_switch_source`: only an order that is final and provably charged nothing, and it is read
+    from the vendor NOW, never taken from our row. The new attempt gets a new idempotency key and
+    client request id (:func:`_rekey`, at most ``CARD_MAX_REKEYS``) and avoids the failed card
+    unless the account was the problem. (3) The supplier's order waits for a fresh sign-in
+    (ADR-096): order and key stay, the new session continues it.
 
     The job stays ``needs_manual``: the caller (API) lifts the hold of the order and queues it.
     ``by="buyer"``: the stored session is deleted, the caller seals the fresh one."""
@@ -3646,8 +3443,9 @@ async def start_new_attempt(
         ref, key = job.upstream_ref, job.idempotency_key
         if ref is None and not progress.never_sent(job):
             return "not_possible"
-        if ref is not None and offer.ref.adapter != "zovocard":
+        if ref is not None and offer.ref.adapter not in CHECKS_FIRST:
             return "not_possible"
+        goes_on = job.error_code == progress.SESSION_NEEDED
         spec = replace(
             _spec(job, offer, "query", ctx.settings.direct_quote_tolerance), read_only=True
         )
@@ -3660,7 +3458,8 @@ async def start_new_attempt(
             return "supplier_unreadable"
         if res.outcome in (Outcome.RETRYABLE, Outcome.AMBIGUOUS):
             return "supplier_unreadable"
-        if (
+        goes_on = goes_on and res.error_code == progress.SESSION_NEEDED
+        if not goes_on and (
             res.outcome is not Outcome.FATAL
             or res.error_code != "order_failed_precharge"
             or not res.precharge_clean
@@ -3680,7 +3479,9 @@ async def start_new_attempt(
             await db.rollback()
             return "changed"  # staff or the engine acted meanwhile: their action wins
         card = None
-        if ref is not None:
+        if goes_on:
+            job.progress = progress.continued(job.progress, ref=ref or "", by=by, now=now)
+        elif ref is not None:
             if not await _rekey(db, job):
                 await db.rollback()
                 return "attempts_used"
@@ -3705,6 +3506,7 @@ async def start_new_attempt(
                 "from_ref": clean_detail(ref or "") or None,
                 "card_id": clean_detail(card or "", 48) or None,
                 "other_card": bool(card) and card in progress.avoided_cards(job.progress),
+                "same_order": goes_on,
                 "by": by,
             },
             severity="warning",
@@ -3745,10 +3547,6 @@ async def run_once(ctx: ProcurementContext) -> int:
         await sweep_credentials(ctx)
     except Exception as exc:
         log.error("session sweep failed error=%s", type(exc).__name__)
-    try:  # ADR-066: dedicated cards whose hold is over (throttled, usually a no-op)
-        n += await sweep_held_cards(ctx)
-    except Exception as exc:
-        log.error("held card sweep failed error=%s", type(exc).__name__)
     while n < 100 and await process_outbox_one(ctx):
         n += 1
     for jid, tid in await due_jobs(ctx):

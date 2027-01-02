@@ -683,8 +683,10 @@ export interface FundingSettings {
   vmcardio_bin_priority?: string[]
   /** ADR-055: skip a vmcardio product with this many open-card slots left or fewer */
   vmcardio_reserve_slots?: number
-  /** ADR-066: days a finished dedicated card stays frozen before it is deleted (0-90) */
-  zzshu_card_hold_days?: number
+  /** ADR-096: ZZSHU ahead of the other ChatGPT suppliers during a promotion */
+  zzshu_first?: 'off' | 'on' | 'auto'
+  /** last day (UTC, YYYY-MM-DD) of ``on``; empty = until it is switched off */
+  zzshu_first_until?: string
   /** owner 2026-12-16: a product's own BIN order, ranked before everything else for that product */
   bin_priority_by_product?: Partial<Record<DirectVendorProduct, string[]>>
   /** owner 2026-12-16: a card at its use cap is reset after this many days without a charge (0 = never; else 30-365) */
@@ -731,6 +733,39 @@ export interface ChargeCheck {
     first_sent_at: string | null
   }
 }
+/** ADR-096: our account at card.zzshu.pro */
+export interface ZzshuOrder {
+  no: string
+  plan: string | null
+  status: string | null
+  points: number | null
+  card: string | null
+  at: string | null
+  message: string | null
+}
+export interface ZzshuAccount {
+  points: number
+  used: number | null
+  max_uses: number | null
+  /** masked: the full key never leaves the procurement process */
+  key: string
+  total: number
+  page: number
+  page_size: number
+  orders: ZzshuOrder[]
+  /** points the last finished order of this shop cost, and when */
+  last_cost: number | null
+  last_cost_at: string | null
+}
+export const CARD_KEY_RE = /^[A-Za-z0-9_-]{6,80}$/
+export function createZzshuApi(c: ApiClient) {
+  const base = '/admin/procurement/zzshu'
+  return {
+    get: (page = 1) => c.get<ZzshuAccount>(base, { page }),
+    recharge: (code: string) => c.post<{ added: number | null; points: number | null }>(`${base}/recharge`, { code }),
+  }
+}
+
 export const BIN_RE = /^\d{6,9}$/
 export const USD_RE = /^\d{1,5}(\.\d{1,2})?$/
 
