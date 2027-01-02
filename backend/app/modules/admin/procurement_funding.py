@@ -130,6 +130,10 @@ class FundingIn(BaseModel):
     bin_priority_by_product: dict[str, list[str]] | None = Field(
         default=None, max_length=len(fs.PRODUCT_BIN_KEYS)
     )
+    # ADR-099: product -> range -> the success rate its supplier publishes, in percent
+    bin_rates: dict[str, dict[str, int]] | None = Field(
+        default=None, max_length=len(fs.PRODUCT_BIN_KEYS)
+    )
     card_reuse_after_days: int | None = Field(default=None, ge=0, le=365)
     # older clients: the code in the body. The console confirms the request instead (ADR-084)
     totp_code: str | None = Field(None, min_length=6, max_length=8, repr=False)

@@ -684,6 +684,8 @@ export interface FundingSettings {
   bin_blocked?: string[]
   /** ADR-098: a range that fails waits, ranges that work take turns; off = the order of the lists */
   bins_by_results?: boolean
+  /** ADR-099: product -> range -> the published success rate in percent */
+  bin_rates?: Partial<Record<string, Record<string, number>>>
   /** ADR-055: who opens the dedicated card of a zzshu order, in order (supplier codes) */
   zzshu_card_issuers?: string[]
   /** ADR-055: vmcardio card ranges, best first */
@@ -773,7 +775,7 @@ export function createZzshuApi(c: ApiClient) {
   }
 }
 
-/** ADR-098: one card range at ZovoCard with its results per product */
+/** ADR-098, ADR-099: one card range at ZovoCard, with what is known about it per product */
 export interface CardRange {
   range: string
   offered: boolean
@@ -781,21 +783,51 @@ export interface CardRange {
   blocked: boolean
   listed: boolean
   listed_for: string[]
-  results: { product: string; ok: number; bad: number; proven: boolean; last_code: string | null; waits_until: string | null }[]
+  products: {
+    product: string
+    ok: number
+    bad: number
+    /** failures put down to the buyer's account: not counted in `bad` */
+    account: number
+    /** the published rate that is used, in percent */
+    rate: number | null
+    /** the expected share of orders that go through, in percent */
+    chance: number
+    good: boolean
+    last_code: string | null
+    waits_until: string | null
+  }[]
 }
 export interface CardRangesView {
   by_results: boolean
   ranges: CardRange[]
+  /** the live rates of another supplier, for ChatGPT */
+  live?: { at?: string; supplier?: string; gpt?: Record<string, { pct: number; n: number }> }
 }
-export type RangeState = 'works' | 'ready' | 'absent' | 'waits' | 'blocked' | 'unlisted'
+export type RangeState = 'first' | 'reserve' | 'absent' | 'waits' | 'blocked' | 'unlisted'
 /** What the shop does with a range now: the first that applies */
 export function rangeState(r: CardRange): RangeState {
   if (r.blocked) return 'blocked'
-  if (r.results.some((x) => x.waits_until)) return 'waits'
-  if (!r.listed && !r.listed_for.length) return 'unlisted'
   if (!r.offered) return 'absent'
-  return r.results.some((x) => x.proven) ? 'works' : 'ready'
+  if (r.products.some((x) => x.good && !x.waits_until)) return 'first'
+  if (r.products.some((x) => x.waits_until)) return 'waits'
+  return r.listed || r.listed_for.length || r.products.some((x) => x.rate !== null) ? 'reserve' : 'unlisted'
 }
+/** `532604:95 537882:96` as a table; null when it cannot be read */
+export function parseRates(text: string): Record<string, number> | null {
+  const out: Record<string, number> = {}
+  for (const part of text.split(/[\s,]+/).filter(Boolean)) {
+    const m = /^(\d{6})[:=](\d{1,3})%?$/.exec(part)
+    if (!m || Number(m[2]) > 100) return null
+    out[m[1]!] = Number(m[2])
+  }
+  return Object.keys(out).length > 20 ? null : out
+}
+export const ratesText = (t: Record<string, number> | undefined) =>
+  Object.entries(t ?? {})
+    .sort((a, b) => b[1] - a[1])
+    .map(([bin, pct]) => `${bin}:${pct}`)
+    .join(' ')
 export const BIN_RE = /^\d{6,9}$/
 export const USD_RE = /^\d{1,5}(\.\d{1,2})?$/
 

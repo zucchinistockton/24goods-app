@@ -23,7 +23,7 @@ from __future__ import annotations
 
 import logging
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -101,6 +101,21 @@ async def block_card(redis: Any, supplier_id: uuid.UUID, product: str, card_id: 
         await redis.set(key, ",".join(ids[-BLOCKED_MAX:]), ex=BLOCKED_TTL_S)
     except Exception as exc:
         log.warning("blocked card not kept error=%s", type(exc).__name__)
+
+
+async def unblock_cards(
+    redis: Any, supplier_id: uuid.UUID, product: str, cards: Iterable[str]
+) -> None:
+    """The cards were not the cause after all: they may pay for ``product`` again."""
+    try:
+        left = sorted(await blocked_cards(redis, supplier_id, product) - set(cards))
+        key = blocked_key(supplier_id, product)
+        if left:
+            await redis.set(key, ",".join(left), ex=BLOCKED_TTL_S)
+        else:
+            await redis.delete(key)
+    except Exception as exc:
+        log.warning("blocked cards not released error=%s", type(exc).__name__)
 
 
 async def behind(redis: Any, supplier_id: uuid.UUID, product: str) -> bool:

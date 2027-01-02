@@ -3,9 +3,9 @@
 
 from __future__ import annotations
 
-from typing import cast
+from typing import Any, cast
 
-from app.suppliers.avanfinity.chatgpt import ChatGptOrders
+from app.suppliers.avanfinity.chatgpt import ChatGptOrders, bin_rates
 from app.suppliers.avanfinity.client import AvanfinityClient
 from app.suppliers.avanfinity.telegram import NameCheck, TelegramOrders
 from app.suppliers.base import Availability, Capability, JobSpec, OfferSpec, Result
@@ -24,6 +24,10 @@ class AvanfinitySupplier(SmsSupplier):
         super().__init__(code, client)
         self.telegram = TelegramOrders(client)
         self.chatgpt = ChatGptOrders(client)
+
+    async def bin_rates(self) -> dict[str, dict[str, Any]]:
+        """How OpenAI payments went per card range here, over all customers (ADR-099)."""
+        return bin_rates(await self.chatgpt.client.rows("/products"))
 
     def _orders(self, offer: OfferSpec) -> TelegramOrders | ChatGptOrders:
         return self.telegram if offer.params.get("product") == TELEGRAM else self.chatgpt

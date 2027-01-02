@@ -60,12 +60,12 @@ def name(code: Any) -> str:
     return NAMES.get(str(code), str(code or "-"))
 
 
-def explain(code: Any, supplier: Any, *, named: bool = False) -> list[Line]:
+def explain(code: Any, supplier: Any, *, named: bool = False, word: str = "") -> list[Line]:
     """The supplier's code as a reason and, where staff can do something, what. ``named``: say
-    which supplier it was first (the message does not do so itself)."""
+    which supplier it was first (the message does not do so itself). ``word``: a known reason."""
     text = str(code or "unknown")
     low = text.lower()
-    word = next((w for w, parts in REASONS if any(p in low for p in parts)), "other")
+    word = word or next((w for w, parts in REASONS if any(p in low for p in parts)), "other")
     out: list[Line] = [T("proc.last_supplier", supplier=name(supplier))] if named else []
     out.append(T("proc.switch_why", reason=T(f"why.{word}"), code=text[:64]))
     if f"todo.{word}" in notify_tg.TEXTS["en"]:
@@ -117,7 +117,9 @@ async def alert_switches(res: Resources, db: AsyncSession, tid: uuid.UUID, now: 
         if not d.get("from_ref") and d.get("vendor"):  # refused before an order: its figures
             code = f"{code}, {d['vendor']}"
         if action == "procurement.precharge_failover":
-            lines += [T("proc.switched", frm=frm, to=to), *explain(code, d.get("from"))]
+            word = "two_cards" if d.get("two_cards") is True else ""
+            lines.append(T("proc.switched", frm=frm, to=to))
+            lines += explain(code, d.get("from"), word=word)
         elif action == "procurement.issuer_switched":
             lines.append(T("proc.issuer_backup", frm=frm, to=to))
         elif action == "procurement.card_range_switched":

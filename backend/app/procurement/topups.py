@@ -12,6 +12,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime, time, timezone
 from decimal import Decimal
+from typing import Any
 
 from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -20,6 +21,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core import funding as fs
 from app.core.audit import audit
 from app.models import ProcurementFunding, ProcurementJob, SupplierOffer, Tenant
+from app.procurement import binrates
 from app.procurement.funding import never_funding_cards
 from app.suppliers.base import FundingPolicy, job_idempotency_key
 
@@ -127,7 +129,9 @@ async def policy(
     avoid: frozenset[str] = frozenset(),
     failed: frozenset[str] = frozenset(),
     other_range: bool = False,
+    redis: Any = None,
 ) -> FundingPolicy:
+    """``redis``: where the live rates per card range are kept (ADR-099); None = settings only."""
     st = await settings_of(db, tenant_id)
     spent = await spent_today(db, tenant_id, now) if st["auto_recharge"] else 0
     return FundingPolicy(
@@ -155,6 +159,10 @@ async def policy(
         bins_by_results=st["bins_by_results"] is True,
         failed_cards=failed,
         other_range=other_range,
+        bin_rates=binrates.merge(
+            st["bin_rates"],  # type: ignore[arg-type]
+            await binrates.read(redis, tenant_id) if redis is not None else {},
+        ),
     )
 
 

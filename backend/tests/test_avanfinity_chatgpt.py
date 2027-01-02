@@ -475,31 +475,30 @@ async def test_the_pause_grows_to_a_day_at_most(env):
 
 
 async def test_a_card_with_a_blocked_checkout_is_not_used_again(env, dup):  # noqa: F811
-    """ADR-097: the vendor refused the payment page for card 4243; the next order takes another.
-    ADR-098: a new card of another range was tried for the same order; it is not used again."""
+    """ADR-097: the vendor refused the payment page for a card; the next order takes another.
+    ADR-098: a card of another range paid for the same order."""
     from app.devtools.mock_zovocard import products_fixture
-    from app.devtools.mock_zzshu import MockZzshu
-    from tests.test_procurement_card_modes import _two_cards
+    from tests.test_procurement_card_modes import _funding, _two_cards
     from tests.test_procurement_direct import _zovo
 
+    await _funding(env, auto_recharge=True)
     vendor = _two_cards()
     vendor.direct_fee_status = "released"
     vendor.products = [{**products_fixture()[0], "bin": "532604"}]
-    vendor.bad_bins = {"537800", "532604"}
-    await _both(env, dup, _vendor(), MockZzshu(), zovo=False)
+    vendor.bad_bins = {"532604"}
     auto = {"product": "gpt", "plan": "plus", "card_mode": "auto_existing"}
     sid, _ = await _zovo(dup, vendor, auto, code="zovocard_b", priority=5)
     buyer, order = await dup.paid_direct(gpt_session(new_marker()))
     await _drive(env, dup, order, buyer, rounds=18)
-    refused = [str(c) for c in vendor.direct_cards_sent]
-    assert len(refused) == 2 and refused[0] == "4243"
-    assert await routing.blocked_cards(env.res.redis, sid, "gpt") == set(refused)
-    (row,) = await _audit(env, "procurement.precharge_failover")
-    assert row[1]["problem"] == "checkout_blocked" and row[1]["to"] == "zzshu"
+    first, second = vendor.direct_cards_sent
+    assert str(vendor.cards[first]["card_number"]).startswith("532604")  # the range with a rate
+    assert second in (4242, 4243)
+    assert await routing.blocked_cards(env.res.redis, sid, "gpt") == {str(first)}
+    assert await _audit(env, "procurement.precharge_failover") == []
     vendor.bad_bins = set()
     buyer, order = await dup.paid_direct(gpt_session(new_marker()))
     await _drive(env, dup, order, buyer, rounds=14)
-    assert str(vendor.direct_cards_sent[-1]) not in refused
+    assert vendor.direct_cards_sent[-1] in (4242, 4243)
 
 
 async def test_a_sign_in_both_suppliers_refuse_is_asked_for_again(env, dup):  # noqa: F811

@@ -725,10 +725,12 @@ Funding settings: `zzshu_first` (`off` | `on` | `auto`), `zzshu_first_until` (`Y
 
 ### Card ranges (ADR-098)
 
-`GET /api/v1/admin/procurement/cards/ranges` (platform staff, read only) -> `{by_results, ranges: [{range, offered, network, area, open_fee, note, not_for_gpt, blocked, listed, listed_for, results:
-[{product, ok, bad, proven, last_code, last_bad, waits_until}]}]}`. `range` are the first six digits; no card number, no order. Results come from ZovoCard's latest 200 orders.
+`GET /api/v1/admin/procurement/cards/ranges` (platform staff, read only) -> `{by_results, ranges: [{range, offered, network, area, open_fee, note, not_for_gpt, blocked, listed, listed_for, products:
+[{product, ok, bad, account, rate, chance, good, last_code, last_bad, waits_until}]}], live: {at, supplier, gpt: {range: {pct, n}}}}`. `range` are the first six digits; no card number, no order, no account.
+Results come from ZovoCard's latest 200 orders; `account` = failures put down to the buyer's account, `rate` = published rate in use, `chance` = expected success (percent), `live` = Avanfinity's 30-day rates.
 
 Funding settings: `bin_blocked` (up to 20 prefixes of 6 to 9 digits, default `["558325", "545020"]`), `bins_by_results` (bool, default true).
+`bin_rates` (ADR-099): `{gpt|claude|grok|gemini: {six digits: percent 0 to 100}}`, up to 20 ranges per product.
 
 ## Card funding and the charge check (ADR-048, 2026-11-19)
 

@@ -67,6 +67,7 @@ FUND_MAX_PAGES = 5  # 500 cards
 FUND_MAX_USAGE_READS = 6  # usage reads per check (best candidates first)
 RANGE_TTL_S = 300.0  # the order list behind the results per card range (a paid job reads it fresh)
 RANGE_PAGES = 2  # of 100 orders
+PRODUCTS_SHOWN = ("gpt", "gemini", "claude", "grok")
 
 
 @dataclass(frozen=True)
@@ -994,6 +995,7 @@ class ZovoCardSupplier:
             results=rg.results(await self._range_orders(fresh), bins)
             if pol.bins_by_results
             else {},
+            rates=pol.bin_rates if pol.bins_by_results else {},
             opened=rg.newest(cards) if pol.bins_by_results else {},
             failed=frozenset(bins[c] for c in pol.failed_cards if c in bins),
             strict=pol.other_range,
@@ -1013,6 +1015,7 @@ class ZovoCardSupplier:
             *pol.blocked_bins,
             *pol.bin_priority,
             *(b for v in pol.product_bins.values() for b in v),
+            *(b for v in pol.bin_rates.values() for b in v),
         ]
         names = list(
             dict.fromkeys(b[:6] for b in (*listed, *(b for _p, b in book.results), *offers))
@@ -1034,20 +1037,28 @@ class ZovoCardSupplier:
                     "listed_for": sorted(
                         k for k, v in pol.product_bins.items() if fd.in_ranges(b, v)
                     ),
-                    "results": [
+                    "products": [
                         {
                             "product": product,
                             "ok": r.ok,
                             "bad": r.bad,
-                            "proven": r.proven,
+                            "account": r.account,
+                            "rate": round(rate * 100, 1) if rate is not None else None,
+                            "chance": round(book.chance(product, b) * 100),
+                            "good": book.good(product, b),
                             "last_code": r.last_code or None,
                             "last_bad": r.last_bad.isoformat() if r.last_bad else None,
-                            "waits_until": r.paused_until.isoformat()
-                            if r.paused_until is not None and r.paused_until > book.now
-                            else None,
+                            "waits_until": until.isoformat() if until is not None else None,
                         }
-                        for (product, x), r in sorted(book.results.items())
-                        if x == b
+                        for product in PRODUCTS_SHOWN
+                        for r, rate, until in [
+                            (
+                                book.of(product, b),
+                                book.rate(product, b),
+                                book.waits_until(product, b),
+                            )
+                        ]
+                        if rate is not None or r.ok or r.bad or r.account
                     ],
                 }
             )
@@ -1139,12 +1150,12 @@ class ZovoCardSupplier:
         topups: list[tuple[str, Decimal]] = []
         busy = False
         reads = 0
-        for last_resort in (False, True):
-            # ranges that wait after failures come last of all: after a new card of another range
-            if last_resort and not book.any_waits(spec.product):
-                break
+        looked = False
+        # a card of a good range, or a new one; then the other ranges; then those that wait after
+        # failures (ADR-099). Money on a card of a weak range is no reason to try that range first
+        for tier in (0, 1, 2):
             for p in plans:
-                if book.waits(spec.product, p.card.bin6) is not last_resort:
+                if book.tier(spec.product, p.card.bin6) != tier:
                     continue
                 if len(usable) >= fd.MAX_CARDS or reads >= FUND_MAX_USAGE_READS:
                     break
@@ -1169,8 +1180,9 @@ class ZovoCardSupplier:
                 break
             if pol is not None and pol.auto_open:
                 opened = await self._open_for(
-                    spec, need.amount, pol, wallet, cards, cost, now, fresh, book, last_resort
+                    spec, need.amount, pol, wallet, cards, cost, now, fresh, book, tier, looked
                 )
+                looked = True
                 if opened is not None:
                     return opened
         if not usable:
@@ -1203,17 +1215,20 @@ class ZovoCardSupplier:
         now: datetime,
         fresh: bool,
         book: rg.RangeBook,
-        last_resort: bool,
+        tier: int,
+        looked: bool,
     ) -> Availability | None:
         """ADR-049: no card can pay, but the wallet can open one. The storefront check only says
         "available" (nothing is spent while buyers browse); the FRESH check of a paid job opens
         the card (``POST /cards/open``) and offers it as the only candidate. ``None`` = no product
         fits (the caller reports the shortfall); a failed opening is a retry."""
         try:
-            products = await self.card_products(fresh=fresh)
+            products = await self.card_products(fresh=fresh and not looked)
         except SupplierError:
             return None
-        plan = fd.pick_open_product(products, need, spec.product, pol, wallet, book, last_resort)
+        plan = fd.pick_open_product(
+            products, need, spec.product, pol, wallet, book, tier == 2, tier == 0
+        )
         if plan is None:
             return None
         if not fresh:

@@ -197,9 +197,9 @@ def other_products(bin6: str, product: str, pol: FundingPolicy) -> bool:
     never pay ``product``. Found 2027-01-02: two cards opened for Google orders still held money,
     so they were preferred for ChatGPT, whose checkout blocks them (5 of 5 orders in three days),
     and no card of the right range was opened."""
-    others = [b for key, bins in pol.product_bins.items() if key != product for b in bins]
-    mine = (*pol.product_bins.get(product, ()), *pol.bin_priority)
-    return in_ranges(bin6, others) and not in_ranges(bin6, mine)
+    both = (pol.product_bins, pol.bin_rates)  # a published rate names the product too (ADR-099)
+    others = [b for table in both for key, bins in table.items() if key != product for b in bins]
+    return in_ranges(bin6, others) and not in_ranges(bin6, _listed(product, pol))
 
 
 def range_ok(
@@ -254,10 +254,11 @@ def plan_cards(
 
     def key(p: CardPlan) -> tuple[Any, ...]:
         return (
-            # the product's own BIN order first (owner 2026-12-16: Google Pay takes the HK ranges),
-            # even over a card that needs no top-up: a card the checkout refuses is not cheaper
+            # good ranges, then the product's own BIN order (owner 2026-12-16: Google Pay takes the
+            # HK ranges), even over a card that needs no top-up: a card the checkout refuses is not
+            # cheaper
+            book.tier(product, p.card.bin6),
             _bin_rank(p.card.bin6, own) if own else 0,
-            book.waits(product, p.card.bin6),
             p.topup > 0,
             preferred.get(str(p.card.id), len(preferred)),
             _bin_rank(p.card.bin6, pol.bin_priority),
@@ -281,37 +282,38 @@ class OpenPlan:
 
 
 def _listed(product: str, pol: FundingPolicy) -> tuple[str, ...]:
-    return (*pol.product_bins.get(product, ()), *pol.bin_priority)
+    """The ranges named for the product: its own list, the general one, those with a rate."""
+    return (*pol.product_bins.get(product, ()), *pol.bin_priority, *pol.bin_rates.get(product, ()))
 
 
 def _hong_kong(p: Any) -> bool:
     return str(getattr(p, "issuing_area", "") or "").strip().lower() in ("hong kong", "香港", "hk")
 
 
+def advised(p: Any, bin6: str, product: str, pol: FundingPolicy) -> bool:
+    """Named for the product, and the supplier's own remark does not advise against it."""
+    return in_ranges(bin6, _listed(product, pol)) and not (
+        product == "gpt" and getattr(p, "not_for_gpt", False)
+    )
+
+
 def open_rank(p: Any, bin6: str, product: str, pol: FundingPolicy, book: RangeBook) -> tuple:
-    """Which range a NEW card is opened in, smallest first (ADR-098):
+    """Which range a NEW card is opened in, smallest first (ADR-099):
 
-    0. ranges the owner put above the first one that has proven itself: new recommendations;
-    1. proven ranges, in turns: the one whose newest card is the oldest;
-    2. the other ranges on the owner's list in their order, weak ones after them;
-    3. ranges on no list, or that the supplier itself advises against for the product;
-    4. (last resort only) ranges that wait after failures.
+    0. good ranges (expected success 90 % and more), in turns: the one whose newest card is oldest;
+    1. the other ranges named for the product, the most likely first, then in the lists' order;
+    2. ranges on no list, or that the supplier itself advises against for the product;
+    3. (last resort only) ranges that wait after failures.
 
-    Without results (none yet, or switched off) this is the owner's order."""
-    order = _listed(product, pol)
-    pos = _bin_rank(bin6, order)
-    r = book.of(product, bin6)
-    proven = [_bin_rank(b, order) for (x, b), v in book.results.items()
-              if x == product and v.proven and not book.waits(product, b)]  # fmt: skip
+    Without rates and results (switched off) this is the owner's order."""
+    pos = _bin_rank(bin6, _listed(product, pol))
     if book.waits(product, bin6):
-        return (4, "", pos)
-    if pos == len(order) or (product == "gpt" and getattr(p, "not_for_gpt", False)):
-        return (3, "", pos)
-    if r.proven:
-        return (1, book.opened.get(bin6, ""), pos)
-    if r.weak:
-        return (2, "weak", pos)
-    return (0 if pos < min(proven, default=pos + 1) else 2, "", pos)
+        return (3, "", 0, pos)
+    if not advised(p, bin6, product, pol):
+        return (2, "", 0, pos)
+    if book.good(product, bin6):
+        return (0, book.opened.get(bin6, ""), 0, pos)
+    return (1, "", -round(book.chance(product, bin6), 2), pos)
 
 
 def pick_open_product(
@@ -322,6 +324,7 @@ def pick_open_product(
     wallet: Decimal | None,
     book: RangeBook | None = None,
     last_resort: bool = False,
+    good_only: bool = False,
 ) -> OpenPlan | None:
     """ADR-049: the card product to open for an order that no card can pay, or ``None``. Only an
     enabled product with a known opening fee and minimum that does not block ``product``'s
@@ -353,6 +356,8 @@ def pick_open_product(
             continue
         bin6 = re.sub(r"\D", "", str(getattr(p, "bin", "") or ""))[:6]
         if not range_ok(bin6, product, pol, book, last_resort):
+            continue
+        if good_only and not (book.good(product, bin6) and advised(p, bin6, product, pol)):
             continue
         if product == "gpt" and _hong_kong(p) and not in_ranges(bin6, _listed(product, pol)):
             continue  # 0 of 5: ChatGPT's checkout blocks cards from there

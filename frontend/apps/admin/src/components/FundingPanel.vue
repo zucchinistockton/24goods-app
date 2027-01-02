@@ -14,6 +14,8 @@ import {
   DIRECT_VENDOR_PRODUCTS as PRODUCT_BIN_KEYS,
   USD_RE,
   createFundingApi,
+  parseRates,
+  ratesText,
   type DirectVendorProduct as ProductBinKey,
   type FundingTopup,
   type FundingView,
@@ -49,6 +51,7 @@ const form = reactive({
   vmReserve: '',
   reuseDays: '',
   productBins: Object.fromEntries(PRODUCT_BIN_KEYS.map((k) => [k, ''])) as Record<ProductBinKey, string>,
+  rates: Object.fromEntries(PRODUCT_BIN_KEYS.map((k) => [k, ''])) as Record<ProductBinKey, string>,
 })
 const saving = ref(false)
 const errors = reactive<Record<string, string>>({})
@@ -78,6 +81,7 @@ function fill(v: FundingView) {
     productBins: Object.fromEntries(
       PRODUCT_BIN_KEYS.map((k) => [k, (v.settings.bin_priority_by_product?.[k] ?? []).join(' ')]),
     ) as Record<ProductBinKey, string>,
+    rates: Object.fromEntries(PRODUCT_BIN_KEYS.map((k) => [k, ratesText(v.settings.bin_rates?.[k])])) as Record<ProductBinKey, string>,
   })
 }
 async function load() {
@@ -110,6 +114,15 @@ const productBins = computed(() => {
 function sameProductBins(a: Partial<Record<string, string[]>> | undefined, b: Partial<Record<string, string[]>>) {
   return PRODUCT_BIN_KEYS.every((k) => (a?.[k] ?? []).join(' ') === (b[k] ?? []).join(' '))
 }
+/** ADR-099: the published rates; a product left empty is not sent */
+const rates = computed(() => {
+  const out: Partial<Record<ProductBinKey, Record<string, number>>> = {}
+  for (const k of PRODUCT_BIN_KEYS) {
+    const table = parseRates(form.rates[k])
+    if (table && Object.keys(table).length) out[k] = table
+  }
+  return out
+})
 function validate(): boolean {
   for (const k of Object.keys(errors)) delete errors[k]
   if (!USD_RE.test(form.daily_cap_usd.trim()) || Number(form.daily_cap_usd) > 10000) errors.daily_cap_usd = t('funding.err.daily')
@@ -139,6 +152,7 @@ function validate(): boolean {
   if (!/^\d{1,3}$/.test(form.reuseDays.trim()) || (reuse !== 0 && (reuse < 30 || reuse > 365))) errors.reuseDays = t('funding.err.reuseDays')
   if (Object.values(productBins.value).some((l) => l.length > 20 || l.some((b) => !BIN_RE.test(b))))
     errors.productBins = t('funding.err.productBins')
+  if (PRODUCT_BIN_KEYS.some((k) => parseRates(form.rates[k]) === null)) errors.rates = t('funding.err.rates')
   return !Object.keys(errors).length
 }
 const changed = computed(() => {
@@ -164,7 +178,8 @@ const changed = computed(() => {
     (s.vmcardio_bin_priority ?? []).join(' ') !== vmBins.value.join(' ') ||
     Number(s.vmcardio_reserve_slots ?? 1) !== Number(form.vmReserve) ||
     Number(s.card_reuse_after_days ?? 40) !== Number(form.reuseDays) ||
-    !sameProductBins(s.bin_priority_by_product, productBins.value)
+    !sameProductBins(s.bin_priority_by_product, productBins.value) ||
+    PRODUCT_BIN_KEYS.some((k) => ratesText(s.bin_rates?.[k]) !== form.rates[k].trim())
   )
 })
 async function save() {
@@ -195,6 +210,7 @@ async function save() {
         vmcardio_reserve_slots: Number(form.vmReserve),
         card_reuse_after_days: Number(form.reuseDays),
         bin_priority_by_product: productBins.value,
+        bin_rates: rates.value,
       }),
     )
     toastOk(t('funding.saved'))
@@ -303,6 +319,14 @@ const when = (iso: string | null) => (iso ? iso.replace('T', ' ').slice(0, 16) +
             </el-input>
           </div>
           <div class="muted small">{{ t('funding.productBinsHint') }}</div>
+        </el-form-item>
+        <el-form-item :label="t('funding.rates')" :error="errors.rates">
+          <div class="product-bins">
+            <el-input v-for="k in PRODUCT_BIN_KEYS" :key="k" v-model="form.rates[k]" class="mono rates" spellcheck="false" autocomplete="off">
+              <template #prepend>{{ t(`funding.product.${k}`) }}</template>
+            </el-input>
+          </div>
+          <div class="muted small">{{ t('funding.ratesHint') }}</div>
         </el-form-item>
         <el-form-item :label="t('funding.issuers')" :error="errors.issuers">
           <el-input v-model="form.issuers" class="mono" spellcheck="false" autocomplete="off" />

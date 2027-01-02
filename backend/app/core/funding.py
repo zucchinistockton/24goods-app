@@ -29,9 +29,9 @@ from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-# the owner's recommended card ranges (2026-11-19): success rate >= 90 %; the two Visa ranges on top
-# since 2027-01-02, used as soon as the supplier offers them (ADR-098)
-DEFAULT_BINS = ("486555", "446602", "532604", "537882", "428852", "446619", "474613", "537872")
+# the card ranges for every product, best first: those the supplier's API offers (owner 2026-11-19
+# and 2027-01-02; 486555, 446602 and 428852 left the list because it does not)
+DEFAULT_BINS = ("532604", "537882", "537872", "441370", "474613", "555659", "446619")
 MAX_BINS = 20
 # ADR-098 (owner 2027-01-02): ranges that are never used again, for no product and at no issuer.
 # ChatGPT's checkout blocked 5 of 5 orders paid with them
@@ -48,14 +48,26 @@ ZZSHU_FIRST = ("off", "on", "auto")  # ADR-096
 REUSE_DAYS = (40, 0, 365)
 _BIN_RE = re.compile(r"^\d{6,9}$")
 # owner 2026-12-16 (#172): a BIN priority PER PRODUCT, ranked before everything else for that
-# product (Google Pay takes HK ranges, so Gemini prefers them; the supplier names these for Google,
-# and 545020 / 558325 left the list with ADR-098). A product without a list uses the global
-# ``bin_priority`` alone. The keys mirror the direct engine's products (the core cannot import the
-# supplier package; a test pins the two together).
+# product (Google Pay takes HK ranges, so Gemini prefers them). Since ADR-099 the published rates
+# below come first and this order decides between ranges without one. A product without a list uses
+# the global ``bin_priority`` alone. The keys mirror the direct engine's products (the core cannot
+# import the supplier package; a test pins the two together).
 PRODUCT_BIN_KEYS = ("gpt", "claude", "grok", "gemini")
 DEFAULT_PRODUCT_BINS: dict[str, tuple[str, ...]] = {
-    "gemini": ("533347", "534934", "537165", "544937", "223467")
-}
+    "gemini": (
+        "537165", "537882", "555659", "474613", "223467", "446619", "534934", "544937", "533347",
+    )
+}  # fmt: skip
+# ADR-099 (owner 2027-01-02): what the suppliers publish per range and merchant, in percent.
+# ZovoCard names bands for 90 days (90 and more = 95, 80 to 90 = 85), Avanfinity numbers; the lower
+# one is used. Ranges that are not on offer today count from the day they are
+DEFAULT_RATES: dict[str, dict[str, int]] = {
+    "gpt": {"532604": 95, "537872": 95, "537882": 95, "428852": 95, "441370": 85, "474613": 85},
+    "gemini": {
+        "537165": 95, "532113": 95, "544923": 95, "532406": 95,
+        "537882": 88, "555659": 85, "474613": 85, "537872": 85,
+    },
+}  # fmt: skip
 # (default, minimum, maximum) in USD
 LIMITS: dict[str, tuple[Decimal, Decimal, Decimal]] = {
     "daily_cap_usd": (Decimal(300), Decimal(0), Decimal(10000)),
@@ -111,6 +123,7 @@ def defaults() -> dict[str, Any]:
         "zzshu_first": ZZSHU_FIRST[0],
         "zzshu_first_until": "",
         "bin_priority_by_product": {k: list(v) for k, v in DEFAULT_PRODUCT_BINS.items()},
+        "bin_rates": {k: dict(v) for k, v in DEFAULT_RATES.items()},
         "card_reuse_after_days": REUSE_DAYS[0],
     }
 
@@ -226,6 +239,26 @@ def _product_bins(v: Any) -> dict[str, list[str]]:
     return out
 
 
+def _rates(v: Any) -> dict[str, dict[str, int]]:
+    """``{product: {range of six digits: percent}}``; an empty table removes the product's rates."""
+    if not isinstance(v, Mapping) or len(v) > len(PRODUCT_BIN_KEYS):
+        raise ValueError("bin_rates")
+    out: dict[str, dict[str, int]] = {}
+    for key, table in v.items():
+        if key not in PRODUCT_BIN_KEYS or not isinstance(table, Mapping) or len(table) > MAX_BINS:
+            raise ValueError("bin_rates")
+        clean: dict[str, int] = {}
+        for b, pct in table.items():
+            if not re.fullmatch(r"\d{6}", str(b)) or isinstance(pct, bool):
+                raise ValueError("bin_rates")
+            if not isinstance(pct, int) or not 0 <= pct <= 100:
+                raise ValueError("bin_rates")
+            clean[str(b)] = pct
+        if clean:
+            out[str(key)] = clean
+    return out
+
+
 def validate(patch: Mapping[str, Any], current: Mapping[str, Any] | None = None) -> dict[str, Any]:
     """``current`` (normalised) with ``patch`` applied; raises ``ValueError(<field>)``."""
     out = dict(normalize(current))
@@ -244,6 +277,8 @@ def validate(patch: Mapping[str, Any], current: Mapping[str, Any] | None = None)
             out[key] = _bins(v, key)
         elif key == "bin_priority_by_product":
             out[key] = _product_bins(v)
+        elif key == "bin_rates":
+            out[key] = _rates(v)
         elif key == "card_reuse_after_days":
             out[key] = _reuse_days(v)
         elif key == "zzshu_card_issuers":
@@ -290,6 +325,7 @@ def normalize(raw: Mapping[str, Any] | None) -> dict[str, Any]:
         ("vmcardio_bin_priority", lambda v: _bins(v, "vmcardio_bin_priority")),
         ("bin_blocked", lambda v: _bins(v, "bin_blocked")),
         ("bin_priority_by_product", _product_bins),
+        ("bin_rates", _rates),
         ("card_reuse_after_days", _reuse_days),
     ):
         try:

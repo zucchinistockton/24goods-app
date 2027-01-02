@@ -20,7 +20,7 @@ from sqlalchemy import select, update
 from app.core.audit import audit
 from app.core.db import tenant_session
 from app.models import SupplierAccount, SupplierOffer, Tenant
-from app.procurement import topups
+from app.procurement import binrates, topups
 from app.procurement.context import ProcurementContext
 from app.suppliers.base import (
     Balance,
@@ -346,7 +346,8 @@ async def refresh_offers(ctx: ProcurementContext, ref: SupplierRef) -> int:
             )
         ).all()
         # ADR-048: a direct plan is in stock while a card, or an allowed top-up, can pay it
-        policy = await topups.policy(db, ref.tenant_id, ref.id, datetime.now(timezone.utc))
+        now = datetime.now(timezone.utc)
+        policy = await topups.policy(db, ref.tenant_id, ref.id, now, redis=ctx.redis)
     if not offers:
         return 0
     try:
@@ -423,7 +424,8 @@ async def check_offer(
             )
         ).first()
         if row is not None:
-            policy = await topups.policy(db, tenant_id, row.id, datetime.now(timezone.utc))
+            now = datetime.now(timezone.utc)
+            policy = await topups.policy(db, tenant_id, row.id, now, redis=ctx.redis)
     if row is None:
         raise SupplierNotFound
     ref = SupplierRef(row.id, tenant_id, row.code, row.adapter, row.env, row.health)
@@ -505,7 +507,12 @@ SWEEP_INTERVAL_S = 1800.0  # scheduled leftover sweep (owner 2026-11-21)
 async def run_loop(ctx: ProcurementContext, stop: asyncio.Event) -> None:
     last_ledger = float("-inf")
     last_sweep = float("-inf")
+    last_rates = float("-inf")
     while not stop.is_set():
+        try:  # before the first stock check, which already uses them
+            last_rates = await binrates.refresh(ctx, last_rates)
+        except Exception as exc:  # the settings decide until the next pass
+            log.warning("card range rates not refreshed error=%s", type(exc).__name__)
         try:
             await refresh_all(ctx)
         except Exception:

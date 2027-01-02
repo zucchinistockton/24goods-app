@@ -123,7 +123,7 @@ TEXTS: dict[str, dict[str, str]] = {
         "proc.range_refused": "{product} refused a card of the range {bin} (ends in {last4}), "
         "nothing was charged ({code})",
         "proc.range_next": "The order is tried once more at {supplier} with a card of another "
-        "range. The refused range now waits at least a day",
+        "range. If that one is accepted, the refused range waits a day",
         "proc.cooldown": "{supplier} failed {n} {product} orders in a row (nothing was charged). "
         "For {hours} h new orders go to the other suppliers first, then it is tried again",
         "proc.recovered": "{supplier} finished a {product} order and is back in its normal place",
@@ -135,6 +135,8 @@ TEXTS: dict[str, dict[str, str]] = {
         "why.silent": "it did not answer",
         "why.stock": "it does not offer this right now",
         "why.card": "no card could pay",
+        "why.two_cards": "it refused two cards of different ranges, so the cards are probably not "
+        "the cause",
         "why.range": "its card was refused and it has no other card range to try",
         "why.paused": "it is paused after earlier failures",
         "why.other": "it refused the order",
@@ -143,6 +145,8 @@ TEXTS: dict[str, dict[str, str]] = {
         "todo.checkout": "nothing now. The shop does not use this card for this product again",
         "todo.silent": "check its website. If it is down, the backups keep selling",
         "todo.card": "check the cards and the daily limit under Suppliers, card funding",
+        "todo.two_cards": "nothing now. If the next supplier fails too, ask the buyer to check the "
+        "account (country, unpaid plan) or to use another one",
         "todo.range": "look at the card ranges under Suppliers, card funding, and add another one",
         "todo.other": "if this message comes again, pass it on to your developer",
         "proc.wallet_short": "Not enough for: {plans}",
@@ -297,7 +301,8 @@ TEXTS: dict[str, dict[str, str]] = {
         "proc.sms_backup": "{frm} 没有提供国家 {country} 的号码，已改由 {to} 提供",
         "proc.issuer_backup": "{frm} 未能为 ZZSHU 订单开卡，已改由 {to} 开卡",
         "proc.range_refused": "{product} 拒绝了卡段 {bin} 的卡（尾号 {last4}），未扣款（{code}）",
-        "proc.range_next": "订单将在 {supplier} 用其他卡段的卡再试一次。被拒的卡段至少暂停一天",
+        "proc.range_next": "订单将在 {supplier} 用其他卡段的卡再试一次。"
+        "如果成功，被拒的卡段暂停一天",
         "proc.cooldown": "{supplier} 连续 {n} 笔 {product} 订单失败（均未扣款）。"
         "{hours} 小时内新订单优先走其他供应商，之后会自动重试",
         "proc.recovered": "{supplier} 已成功完成一笔 {product} 订单，恢复正常优先级",
@@ -309,6 +314,7 @@ TEXTS: dict[str, dict[str, str]] = {
         "why.silent": "没有响应",
         "why.stock": "目前不提供该商品",
         "why.card": "没有可用于付款的卡",
+        "why.two_cards": "两张不同卡段的卡都被拒绝，原因很可能不在卡",
         "why.range": "卡被拒绝，且没有其他卡段可用",
         "why.paused": "因之前多次失败已暂停",
         "why.other": "拒绝了该订单",
@@ -317,6 +323,8 @@ TEXTS: dict[str, dict[str, str]] = {
         "todo.checkout": "暂时无需处理，店铺不会再用这张卡购买该商品",
         "todo.silent": "请查看其网站；如果已停机，备用供应商会继续发货",
         "todo.card": "请在「供应商 → 卡片资金」中检查卡片和每日额度",
+        "todo.two_cards": "暂时无需处理；如果下一个供应商也失败，"
+        "请让买家检查账号（国家、未付款的套餐）或换一个账号",
         "todo.range": "请在「供应商 → 卡片资金」中查看卡段，并添加新的卡段",
         "todo.other": "如果再次收到此消息，请转给开发人员",
         "proc.wallet_short": "余额不够购买：{plans}",

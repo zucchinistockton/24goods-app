@@ -288,6 +288,8 @@ class FundingPolicy:
     # results; the cards THIS order failed on, whose ranges come last, or are out (``other_range``)
     blocked_bins: tuple[str, ...] = ()
     bins_by_results: bool = True
+    # ADR-099: product -> range -> the published success rate (0 to 1), the lowest one known
+    bin_rates: Mapping[str, Mapping[str, float]] = field(default_factory=dict)
     failed_cards: frozenset[str] = frozenset()
     other_range: bool = False
 

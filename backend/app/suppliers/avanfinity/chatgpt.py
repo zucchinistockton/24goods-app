@@ -149,6 +149,23 @@ def best_card(rows: Any) -> Card | None:
     return max(found, key=lambda f: f[:2])[2] if found else None
 
 
+def bin_rates(rows: Any) -> dict[str, dict[str, Any]]:
+    """Range -> ``{pct, n}``: the share of OpenAI payments of the last 30 days that went through
+    with the supplier's cards of that range, over all its customers, and how many there were."""
+    found: dict[str, tuple[Decimal, int]] = {}
+    for r in _dicts(rows):
+        a = r.get("openAiAuthorization")
+        bps, n = (a.get("successRateBps"), a.get("attempts")) if isinstance(a, dict) else (None, 0)
+        bins = {str(b)[:6] for b in (r.get("displayBins") or [r.get("displayBin")]) if b}
+        if not isinstance(bps, int) or not isinstance(n, int) or n <= 0 or not 0 <= bps <= 10000:
+            continue
+        for b in bins:
+            if len(b) == 6 and b.isdigit():
+                paid, seen = found.get(b, (Decimal(0), 0))
+                found[b] = (paid + Decimal(bps) * n / 10000, seen + n)
+    return {b: {"pct": float(round(p * 100 / n, 1)), "n": n} for b, (p, n) in found.items()}
+
+
 @dataclass(frozen=True)
 class Quote:
     token: str

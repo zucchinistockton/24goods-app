@@ -18,7 +18,7 @@ from sqlalchemy import select
 
 from app.core.db import tenant_session
 from app.models import ProcurementJob
-from app.procurement import service, topups
+from app.procurement import binrates, service, topups
 from app.procurement.context import ProcurementContext
 from app.procurement.funding import funding_card_clash
 from app.suppliers.zovocard import cardpool as cp
@@ -133,9 +133,11 @@ async def ranges(
     ref, supplier, _ = await _client(ctx, tenant_id, supplier_id)
     try:
         async with tenant_session(ctx.maker, tenant_id) as db:
-            pol = await topups.policy(db, tenant_id, ref.id, datetime.now(timezone.utc))
+            now = datetime.now(timezone.utc)
+            pol = await topups.policy(db, tenant_id, ref.id, now, redis=ctx.redis)
         rows = await asyncio.wait_for(supplier.range_report(pol), ctx.settings.probe_timeout_s * 2)
-        return {"by_results": pol.bins_by_results, "ranges": rows}
+        live = await binrates.read(ctx.redis, tenant_id)
+        return {"by_results": pol.bins_by_results, "ranges": rows, "live": live}
     finally:
         await supplier.aclose()
 

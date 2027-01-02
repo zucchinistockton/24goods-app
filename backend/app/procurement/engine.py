@@ -1372,6 +1372,13 @@ async def _other_range(
     return True
 
 
+def _two_refused(job: ProcurementJob) -> bool:
+    """Cards of two ranges were refused for this order (:func:`_other_range` tried the second)."""
+    return progress.engine_retried(job.progress) and ranges.blocked_card(
+        progress.last_failure_code(job.progress)
+    )
+
+
 async def _switch_source(
     ctx: ProcurementContext,
     db: AsyncSession,
@@ -1393,12 +1400,17 @@ async def _switch_source(
     code = res.error_code or ""
     ref, before = job.upstream_ref, job.offer_id
     adapters: frozenset[str] | None = None
+    two_cards = False
     if ref:
         if not res.precharge_clean or code != "order_failed_precharge":
             return False
         if await _other_range(ctx, db, job, res, lease):
             return True
         await _note_failure(ctx, db, job)
+        if two_cards := _two_refused(job):  # ADR-099: not the cards' fault, others may use them
+            cards = {*progress.avoided_cards(job.progress), job.used_card_id or job.card_id or ""}
+            product = routing.product_of(lease.spec.offer.params)
+            await routing.unblock_cards(ctx.redis, job.supplier_id, product, cards)
         if progress.last_problem(job.progress) == "session":
             adapters = CHECKS_FIRST
     elif lease.mode != "submit" or lease.prior_send or job.maybe_sent or _about_the_buyer(code):
@@ -1417,6 +1429,7 @@ async def _switch_source(
         "code": clean_detail(code or reason),
         "vendor": clean_detail(res.detail or ""),
         "problem": progress.last_failure_code(job.progress) if ref else None,
+        **({"two_cards": True} if two_cards else {}),
     }
     await _failover(ctx, db, job, order, reason, settled=bool(ref), adapters=adapters, facts=facts)
     if job.state != "queued" or job.offer_id == before:  # (cannot happen: checked above)
@@ -1832,6 +1845,7 @@ async def _lease(ctx: ProcurementContext, job_id: uuid.UUID, tenant_id: uuid.UUI
                 failed=progress.avoided_cards(job.progress),
                 other_range=offer.ref.adapter == "zovocard"
                 and progress.engine_retried(job.progress),
+                redis=ctx.redis,
             )
             if job.kind == "direct"
             and (
